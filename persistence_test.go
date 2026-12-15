@@ -1392,7 +1392,6 @@ func TestRecoverInterruptedRestoreDropsRollbackWhenLiveExists(t *testing.T) {
 	}
 }
 
-
 func TestObservedModelsIncludesAliases(t *testing.T) {
 	config := testConfig(t)
 	config.SyncOnRecord = true

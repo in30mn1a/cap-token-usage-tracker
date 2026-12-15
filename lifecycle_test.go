@@ -61,7 +61,6 @@ func TestDecodeLifecycleEmptyUsesReliableDefaults(t *testing.T) {
 	}
 }
 
-
 func TestDecodeLifecycleAutoPriceSyncDefaultsAndValidation(t *testing.T) {
 	_, defaults, err := decodeLifecycle(nil)
 	if err != nil {

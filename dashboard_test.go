@@ -1341,7 +1341,6 @@ func TestDashboardSkipsValueAnimationWhenUnchanged(t *testing.T) {
 	}
 }
 
-
 func TestDashboardInlineScriptsParseWithNode(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {

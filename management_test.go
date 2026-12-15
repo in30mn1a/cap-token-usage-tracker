@@ -786,7 +786,6 @@ func TestAPIKeyIdentitiesFromRequestRejectsRepeatedHashes(t *testing.T) {
 	}
 }
 
-
 func TestSyncPricesHTTPAllowsEmptyModelsAndIncludeObserved(t *testing.T) {
 	config := testConfig(t)
 	config.SyncOnRecord = true

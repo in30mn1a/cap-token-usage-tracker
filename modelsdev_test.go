@@ -425,7 +425,6 @@ func TestApplyModelPriceSyncSkipNoOpPreservesRevision(t *testing.T) {
 	}
 }
 
-
 func TestAutoPriceSyncSkipsEmptyDBAndPricesObservedOnStartup(t *testing.T) {
 	var fetches int
 	var fetchMu sync.Mutex
@@ -621,7 +620,6 @@ func TestAutoPriceSyncNewUsageModelUsesCacheAndRetriesOnMappingChange(t *testing
 	}
 	waitForPrice("my-unlisted-model", 4)
 }
-
 
 func TestSaveDeleteWithUnchangedSyncSettingsDoesNotImmediatelyResurrect(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
