@@ -136,6 +136,7 @@
   "efficiency.subtitle": "Average Token / request × average response latency",
   "efficiency.averageTokens": "Average Token / request",
   "efficiency.averageLatency": "Average response latency",
+  "efficiency.topCount": "Top {shown} of {total} models",
   "chart.noCalls": "No calls in this time range",
   "chart.noRequests": "No requests in this time interval",
   "chart.noCost": "No cost data in this time range",

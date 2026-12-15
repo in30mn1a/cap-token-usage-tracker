@@ -1378,3 +1378,44 @@ func TestDashboardInlineScriptsParseWithNode(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardEfficiencyChartLimitsToTopTenByRequests(t *testing.T) {
+	for _, required := range []string{
+		"EFFICIENCY_LIMIT=10",
+		"function selectEfficiencyModels(items)",
+		"models=selectEfficiencyModels(allModels)",
+		"t('efficiency.topCount',{shown:fmt(models.length),total:fmt(allModels.length)})",
+	} {
+		if !strings.Contains(dashboardHTML, required) || !strings.Contains(fullDashboardHTML, required) {
+			t.Fatalf("dashboard missing top-10 efficiency contract %q", required)
+		}
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	const marker = "function selectEfficiencyModels(items)"
+	start := strings.Index(dashboardHTML, marker)
+	end := strings.Index(dashboardHTML[start:], "\n")
+	if start < 0 || end <= 0 {
+		t.Fatal("failed to extract selectEfficiencyModels")
+	}
+	fn := dashboardHTML[start : start+end]
+	script := "var EFFICIENCY_LIMIT=10;\n" + fn + `
+const input = [];
+for (let i = 1; i <= 15; i++) {
+  input.push({ model: 'm-' + i, requests: i === 5 ? 100 : i * 3, total_tokens: i * 1000 });
+}
+input.push({ model: 'tie-high-tokens', requests: 100, total_tokens: 999999 });
+const picked = selectEfficiencyModels(input);
+if (input.length !== 16) throw new Error('mutated input');
+if (picked.length !== 10) throw new Error('expected 10, got ' + picked.length);
+if (picked[0].model !== 'tie-high-tokens') throw new Error('first=' + picked[0].model);
+if (picked[1].model !== 'm-5') throw new Error('second=' + picked[1].model);
+if (picked[9].model !== 'm-8') throw new Error('tenth=' + picked[9].model);
+`
+	cmd := exec.Command(node, "-e", script)
+	if output, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("selectEfficiencyModels behavior failed: %v\n%s", runErr, output)
+	}
+}

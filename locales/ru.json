@@ -136,6 +136,7 @@
   "efficiency.subtitle": "Среднее число токенов на запрос × средняя задержка ответа",
   "efficiency.averageTokens": "Среднее токенов на запрос",
   "efficiency.averageLatency": "Средняя задержка ответа",
+  "efficiency.topCount": "Топ {shown} из {total} моделей",
   "chart.noCalls": "За этот период вызовов нет",
   "chart.noRequests": "В этом интервале запросов не было",
   "chart.noCost": "За этот период данных стоимости нет",

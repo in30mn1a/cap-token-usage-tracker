@@ -136,6 +136,7 @@
   "efficiency.subtitle": "平均 Token / 請求 × 平均響應延遲",
   "efficiency.averageTokens": "平均 Token / 請求",
   "efficiency.averageLatency": "平均響應延遲",
+  "efficiency.topCount": "調用前 {shown} / 共 {total} 個模型",
   "chart.noCalls": "該時間段內暫無調用記錄",
   "chart.noRequests": "該時間段內沒有請求",
   "chart.noCost": "該時間段內暫無費用數據",
