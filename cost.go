@@ -86,27 +86,49 @@ const (
 )
 
 type costQuerySnapshot struct {
-	Range         string
-	Start         time.Time
-	End           time.Time
-	GeneratedAt   time.Time
-	Prices        map[string]ModelPrice
-	PriceSettings PriceSyncSettings
-	PriceRevision uint64
-	HighWater     uint64
-	Generation    uint64
-	Filter        usageFilter
-	Since         time.Time
+	Range           string
+	Start           time.Time
+	End             time.Time
+	GeneratedAt     time.Time
+	Prices          map[string]ModelPrice
+	PriceSettings   PriceSyncSettings
+	PriceRevision   uint64
+	HighWater       uint64
+	Generation      uint64
+	PrunedBefore    int64
+	Filter          usageFilter
+	Since           time.Time
+	EarliestRequest time.Time
+	LastUsed        time.Time
 }
 
 type costCacheKey struct {
 	Range         string
 	StartUnix     int64
 	EndUnix       int64
+	BucketSeconds uint64
 	PriceRevision uint64
 	HighWater     uint64
 	Generation    uint64
+	PrunedBefore  int64
 	Filter        usageFilter
+}
+
+func canonicalCostCacheBounds(snapshot costQuerySnapshot) (int64, int64) {
+	if snapshot.LastUsed.IsZero() {
+		return 0, 0
+	}
+	var startUnix int64
+	if !snapshot.Start.IsZero() {
+		if snapshot.EarliestRequest.IsZero() || snapshot.Start.After(snapshot.EarliestRequest) {
+			startUnix = snapshot.Start.UnixNano()
+		}
+	}
+	var endUnix int64
+	if !snapshot.End.IsZero() && !snapshot.End.After(snapshot.LastUsed) {
+		endUnix = snapshot.End.UnixNano()
+	}
+	return startUnix, endUnix
 }
 
 type costFlight struct {
@@ -206,20 +228,26 @@ func (s *Store) queryCostsByFilter(queryRange usageRange, filter usageFilter) (C
 		return CostResponse{}, result.err
 	}
 	snapshot := result.snapshot
+	startUnix, endUnix := canonicalCostCacheBounds(snapshot)
+	bucketSeconds := compactBucketSeconds(usageRange{Name: snapshot.Range, Start: snapshot.Start, End: snapshot.End}, snapshot.Since, snapshot.GeneratedAt)
 	key := costCacheKey{
 		Range:         snapshot.Range,
-		StartUnix:     snapshot.Start.UnixNano(),
-		EndUnix:       snapshot.End.UnixNano(),
+		StartUnix:     startUnix,
+		EndUnix:       endUnix,
+		BucketSeconds: bucketSeconds,
 		PriceRevision: snapshot.PriceRevision,
 		HighWater:     snapshot.HighWater,
 		Generation:    snapshot.Generation,
+		PrunedBefore:  snapshot.PrunedBefore,
 		Filter:        snapshot.Filter,
 	}
 
 	s.costMu.Lock()
 	if cached, ok := s.costCache[key]; ok {
 		s.costMu.Unlock()
-		return cloneCostResponse(cached), nil
+		cloned := cloneCostResponse(cached)
+		cloned.GeneratedAt = snapshot.GeneratedAt
+		return cloned, nil
 	}
 	if flight, ok := s.costFlights[key]; ok {
 		s.costMu.Unlock()

@@ -484,3 +484,74 @@ func TestConcurrentCostQueriesCoalesce(t *testing.T) {
 		t.Fatalf("coalesced scans = %d, want 1", scans.Load())
 	}
 }
+
+func TestCostQueryCacheHitsAcrossRollingEndAndAllRangeWithoutNewRequests(t *testing.T) {
+	config := testConfig(t)
+	config.SyncOnRecord = true
+	store, err := openStore(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var scans atomic.Int32
+	store.costScanHook = func() { scans.Add(1) }
+
+	if _, err := store.SaveModelPrices(map[string]ModelPrice{"m": {Input: 2, Output: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	reqTime := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "openai", Model: "m"},
+		RequestedAt: reqTime,
+		Counters:    Counters{Requests: 1, InputTokens: 1_000, OutputTokens: 500, TotalTokens: 1_500},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate "All" first load (start=2000-01-01, end=now) then rolling refreshes (start=retainedSince, end=now+15s/30s).
+	now := time.Now().UTC()
+	first, err := store.queryCosts(usageRange{Name: "custom", Start: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), End: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.queryCosts(usageRange{Name: "custom", Start: reqTime, End: now.Add(15 * time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	third, err := store.queryCosts(usageRange{Name: "custom", Start: reqTime.Add(-time.Hour), End: now.Add(45 * time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scans.Load() != 1 {
+		t.Fatalf("rolling refreshes without new requests triggered %d scans, want 1", scans.Load())
+	}
+	if first.Summary.TotalUSD != second.Summary.TotalUSD || second.Summary.TotalUSD != third.Summary.TotalUSD || first.Summary.PricedRequests != 1 {
+		t.Fatalf("cached cost totals diverged: first=%+v second=%+v third=%+v", first.Summary, second.Summary, third.Summary)
+	}
+
+	// End equal to reqTime excludes reqTime (end-exclusive) and must not falsely hit the inclusive cache entry.
+	excluded, err := store.queryCosts(usageRange{Name: "custom", Start: reqTime.Add(-time.Hour), End: reqTime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if excluded.Summary.Requests != 0 || scans.Load() != 2 {
+		t.Fatalf("end-exclusive boundary query = %+v, scans=%d", excluded.Summary, scans.Load())
+	}
+
+	// A new request must invalidate the cache and include the new cost.
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "openai", Model: "m"},
+		RequestedAt: now.Add(time.Second),
+		Counters:    Counters{Requests: 1, InputTokens: 1_000, OutputTokens: 500, TotalTokens: 1_500},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterNew, err := store.queryCosts(usageRange{Name: "custom", Start: reqTime, End: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterNew.Summary.Requests != 2 || scans.Load() != 3 {
+		t.Fatalf("after new request = %+v, scans=%d", afterNew.Summary, scans.Load())
+	}
+}

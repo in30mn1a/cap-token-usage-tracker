@@ -1419,3 +1419,61 @@ if (picked[9].model !== 'm-8') throw new Error('tenth=' + picked[9].model);
 		t.Fatalf("selectEfficiencyModels behavior failed: %v\n%s", runErr, output)
 	}
 }
+
+func TestDashboardSkipsRedundantCostRefreshWhenUnchanged(t *testing.T) {
+	for _, required := range []string{
+		"function parseCostQueryMeta(query)",
+		"function canReuseCurrentCosts(query,initial)",
+		"function recordCostMeta(query,initial,costs)",
+		"var reuseCosts=!earlyCostsPromise&&canReuseCurrentCosts(query,initial);",
+	} {
+		if !strings.Contains(dashboardHTML, required) || !strings.Contains(fullDashboardHTML, required) {
+			t.Fatalf("dashboard missing cost-reuse contract %q", required)
+		}
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	extractLine := func(marker string) string {
+		start := strings.Index(dashboardHTML, marker)
+		end := strings.Index(dashboardHTML[start:], "\n")
+		if start < 0 || end <= 0 {
+			t.Fatalf("failed to extract %q", marker)
+		}
+		return dashboardHTML[start : start+end]
+	}
+	script := "var currentCosts=null,costMeta=null;\n" +
+		extractLine("function parseCostQueryMeta(query)") + "\n" +
+		extractLine("function canReuseCurrentCosts(query,initial)") + "\n" +
+		extractLine("function recordCostMeta(query,initial,costs)") + "\n" + `
+const q1 = 'range=custom&start=2026-08-28T10:20:51.000Z&end=2026-12-15T18:13:48.000Z';
+const init1 = { price_book_revision: 115, request_sequence: 32375, cost_generation: 1, bucket_seconds: 86400, last_used: '2026-12-15T18:10:00.000Z', summary: { requests: 32375 } };
+currentCosts = { price_book_revision: 115, bucket_seconds: 86400, summary: { requests: 32375 } };
+recordCostMeta(q1, init1, currentCosts);
+
+// Rolling end +15s with no new requests -> reuse!
+const q2 = 'range=custom&start=2026-08-28T10:20:51.000Z&end=2026-12-15T18:14:03.000Z';
+if (!canReuseCurrentCosts(q2, init1)) throw new Error('should reuse costs on rolling end with no new requests');
+
+// New request arrives -> must recompute!
+const initNew = Object.assign({}, init1, { request_sequence: 32376, summary: { requests: 32376 } });
+if (canReuseCurrentCosts(q2, initNew)) throw new Error('must not reuse after new request');
+
+// Price book changes -> must recompute!
+const initPrice = Object.assign({}, init1, { price_book_revision: 116 });
+if (canReuseCurrentCosts(q2, initPrice)) throw new Error('must not reuse after price revision bump');
+
+// Rolling window drops an old request -> must recompute!
+const q3 = 'range=custom&start=2026-08-28T10:21:06.000Z&end=2026-12-15T18:14:03.000Z';
+const initDropped = Object.assign({}, init1, { summary: { requests: 32374 } });
+if (canReuseCurrentCosts(q3, initDropped)) throw new Error('must not reuse when old request aged out');
+
+// Source filter changes -> must recompute!
+if (canReuseCurrentCosts(q2 + '&source=openai', init1)) throw new Error('must not reuse when filter changes');
+`
+	cmd := exec.Command(node, "-e", script)
+	if output, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("canReuseCurrentCosts behavior failed: %v\n%s", runErr, output)
+	}
+}

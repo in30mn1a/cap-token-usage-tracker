@@ -251,6 +251,7 @@ type storeActor struct {
 	// prunedBefore is the retention cutoff applied by the last prune.
 	prunedBefore         int64
 	since                time.Time
+	earliestRequest      time.Time
 	lastUsed             time.Time
 	pending              int
 	lastPruneAt          time.Time
@@ -707,7 +708,11 @@ func (s *Store) run(actor *storeActor) {
 				}
 				switch item.mode {
 				case statsQueryInitial:
-					item.resp <- queryResult{initial: view.initialStats(actor.since, actor.lastUsed, item.queryRange, item.filter, now, actor.apiKeyCiphertexts)}
+					initial := view.initialStats(actor.since, actor.lastUsed, item.queryRange, item.filter, now, actor.apiKeyCiphertexts)
+					initial.PriceBookRevision = actor.priceRevision
+					initial.RequestSequence = actor.nextRequestSeq
+					initial.CostGeneration = actor.costGeneration
+					item.resp <- queryResult{initial: initial}
 				case statsQueryTrend:
 					item.resp <- queryResult{trend: view.trendStats(actor.since, item.queryRange, item.filter, now)}
 				case statsQueryGroups:
@@ -757,17 +762,20 @@ func (s *Store) run(actor *storeActor) {
 				}
 				err := item.queryRange.validate()
 				item.resp <- costSnapshotResult{snapshot: costQuerySnapshot{
-					Range:         item.queryRange.Name,
-					Start:         item.queryRange.Start,
-					End:           item.queryRange.End,
-					GeneratedAt:   now,
-					Prices:        cloneModelPrices(actor.modelPrices),
-					PriceSettings: clonePriceSyncSettings(actor.priceSyncSettings),
-					PriceRevision: actor.priceRevision,
-					HighWater:     actor.nextRequestSeq,
-					Generation:    actor.costGeneration,
-					Filter:        item.filter,
-					Since:         actor.since,
+					Range:           item.queryRange.Name,
+					Start:           item.queryRange.Start,
+					End:             item.queryRange.End,
+					GeneratedAt:     now,
+					Prices:          cloneModelPrices(actor.modelPrices),
+					PriceSettings:   clonePriceSyncSettings(actor.priceSyncSettings),
+					PriceRevision:   actor.priceRevision,
+					HighWater:       actor.nextRequestSeq,
+					Generation:      actor.costGeneration,
+					PrunedBefore:    actor.prunedBefore,
+					Filter:          item.filter,
+					Since:           actor.since,
+					EarliestRequest: actor.earliestRequest,
+					LastUsed:        actor.lastUsed,
 				}, err: err}
 			case costChangesCommand:
 				if err := actor.flushPending(time.Now().UTC()); err != nil {
@@ -916,6 +924,7 @@ func (a *storeActor) reload() error {
 	a.lastFlushErr = nil
 	a.lastPruneAt = time.Time{}
 	a.since = time.Time{}
+	a.earliestRequest = time.Time{}
 	a.lastUsed = time.Time{}
 	a.nextRequestSeq = 0
 	a.modelPrices = make(map[string]ModelPrice)
@@ -1051,6 +1060,15 @@ func (a *storeActor) reload() error {
 			}
 			if len(key) == 16 {
 				a.data.countRecord(requestAggregateKey(decodeInt64(key[:8]), request.Dimensions))
+			}
+			if !request.Time.IsZero() {
+				reqTime := request.Time.UTC()
+				if a.earliestRequest.IsZero() || reqTime.Before(a.earliestRequest) {
+					a.earliestRequest = reqTime
+				}
+				if a.lastUsed.IsZero() || reqTime.After(a.lastUsed) {
+					a.lastUsed = reqTime
+				}
 			}
 			return nil
 		})
@@ -2096,8 +2114,11 @@ func (a *storeActor) record(usage normalizedUsage) error {
 		a.apiKeyCiphertexts[ref] = ciphertext
 	}
 	a.pending++
+	if a.earliestRequest.IsZero() || usage.RequestedAt.Before(a.earliestRequest) {
+		a.earliestRequest = usage.RequestedAt.UTC()
+	}
 	if a.lastUsed.IsZero() || usage.RequestedAt.After(a.lastUsed) {
-		a.lastUsed = usage.RequestedAt
+		a.lastUsed = usage.RequestedAt.UTC()
 	}
 
 	if a.lastFlushErr != nil || a.config.SyncOnRecord || a.pending >= a.config.FlushMaxRecords {
@@ -2234,6 +2255,9 @@ func (a *storeActor) flush(now time.Time, force bool) error {
 			}
 		}
 		a.prunedBefore = cutoff
+		if cutoffTime := time.Unix(cutoff, 0).UTC(); !a.earliestRequest.IsZero() && a.earliestRequest.Before(cutoffTime) {
+			a.earliestRequest = cutoffTime
+		}
 		a.lastPruneAt = now
 		a.apiKeyCiphertexts = nextCiphertexts
 		a.apiKeyLabels = nextLabels
@@ -2533,6 +2557,7 @@ func (a *storeActor) reset() error {
 	a.nextRequestSeq = 0
 	a.lastFlushErr = nil
 	a.since = now
+	a.earliestRequest = time.Time{}
 	a.lastUsed = time.Time{}
 	a.apiKeyCiphertexts = make(map[string]string)
 	a.apiKeyLabels = make(map[string]string)

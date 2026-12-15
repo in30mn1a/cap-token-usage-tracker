@@ -141,8 +141,21 @@ func checkStatsEquivalence(t *testing.T, store *Store, rows []RequestDetail, que
 	if err != nil {
 		t.Fatal(err)
 	}
+	book, err := store.QueryPriceBook()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maxSequence uint64
+	for _, row := range rows {
+		if row.Sequence > maxSequence {
+			maxSequence = row.Sequence
+		}
+	}
 	wantInitial := buildInitialStatsForRange(reference, initial.RetainedSince, initial.LastUsed, unbounded, filter, initial.GeneratedAt, nil)
 	wantInitial.BucketSeconds = initial.BucketSeconds
+	wantInitial.PriceBookRevision = book.Revision
+	wantInitial.RequestSequence = maxSequence
+	wantInitial.CostGeneration = initial.CostGeneration
 	wantInitial.Series = rebucketSeries(stats.Series, initial.BucketSeconds)
 	if !reflect.DeepEqual(initial, wantInitial) {
 		t.Fatalf("initial stats for %+v filter %+v:\n got %+v\nwant %+v", queryRange, filter, initial, wantInitial)

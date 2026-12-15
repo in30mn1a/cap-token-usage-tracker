@@ -245,17 +245,20 @@ type StatsResponse struct {
 // InitialStatsResponse excludes dimension rows and per-model time points so the
 // dashboard can render its first screen without parsing the largest payloads.
 type InitialStatsResponse struct {
-	SchemaVersion uint32         `json:"schema_version"`
-	GeneratedAt   time.Time      `json:"generated_at"`
-	Range         string         `json:"range"`
-	RetainedSince time.Time      `json:"retained_since"`
-	LastUsed      time.Time      `json:"last_used"`
-	BucketSeconds uint64         `json:"bucket_seconds"`
-	Summary       Counters       `json:"summary"`
-	Models        []ModelStats   `json:"models"`
-	Series        []SeriesPoint  `json:"series"`
-	Sources       []string       `json:"sources"`
-	APIKeys       []APIKeyOption `json:"api_keys,omitempty"`
+	SchemaVersion     uint32         `json:"schema_version"`
+	GeneratedAt       time.Time      `json:"generated_at"`
+	Range             string         `json:"range"`
+	RetainedSince     time.Time      `json:"retained_since"`
+	LastUsed          time.Time      `json:"last_used"`
+	BucketSeconds     uint64         `json:"bucket_seconds"`
+	PriceBookRevision uint64         `json:"price_book_revision,omitempty"`
+	RequestSequence   uint64         `json:"request_sequence,omitempty"`
+	CostGeneration    uint64         `json:"cost_generation,omitempty"`
+	Summary           Counters       `json:"summary"`
+	Models            []ModelStats   `json:"models"`
+	Series            []SeriesPoint  `json:"series"`
+	Sources           []string       `json:"sources"`
+	APIKeys           []APIKeyOption `json:"api_keys,omitempty"`
 }
 
 type StatsTrendResponse struct {
