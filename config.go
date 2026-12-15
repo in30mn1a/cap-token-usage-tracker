@@ -16,6 +16,10 @@ const (
 	defaultResponseCompression         = true
 	defaultResponseCompressionMinBytes = 1024
 	maxResponseCompressionMinBytes     = 16 << 20
+	defaultAutoPriceSync               = true
+	defaultAutoPriceSyncInterval       = 6 * time.Hour
+	minAutoPriceSyncInterval           = 5 * time.Minute
+	maxAutoPriceSyncInterval           = 168 * time.Hour
 )
 
 type Config struct {
@@ -27,6 +31,8 @@ type Config struct {
 	APIKeySecret                string
 	ResponseCompression         bool
 	ResponseCompressionMinBytes int
+	AutoPriceSync               bool
+	AutoPriceSyncInterval       time.Duration
 }
 
 type configYAML struct {
@@ -38,6 +44,8 @@ type configYAML struct {
 	APIKeySecret                *string `yaml:"api_key_secret"`
 	ResponseCompression         *bool   `yaml:"response_compression"`
 	ResponseCompressionMinBytes *int    `yaml:"response_compression_min_bytes"`
+	AutoPriceSync               *bool   `yaml:"auto_price_sync"`
+	AutoPriceSyncInterval       string  `yaml:"auto_price_sync_interval"`
 }
 
 func defaultConfig() Config {
@@ -50,6 +58,8 @@ func defaultConfig() Config {
 		APIKeySecret:                defaultAPIKeySecret,
 		ResponseCompression:         defaultResponseCompression,
 		ResponseCompressionMinBytes: defaultResponseCompressionMinBytes,
+		AutoPriceSync:               defaultAutoPriceSync,
+		AutoPriceSyncInterval:       defaultAutoPriceSyncInterval,
 	}
 }
 
@@ -91,6 +101,19 @@ func parseConfig(raw []byte) (Config, error) {
 	if input.ResponseCompressionMinBytes != nil {
 		cfg.ResponseCompressionMinBytes = *input.ResponseCompressionMinBytes
 	}
+	if input.AutoPriceSync != nil {
+		cfg.AutoPriceSync = *input.AutoPriceSync
+	}
+	if strings.TrimSpace(input.AutoPriceSyncInterval) != "" {
+		interval, err := time.ParseDuration(strings.TrimSpace(input.AutoPriceSyncInterval))
+		if err != nil {
+			return Config{}, fmt.Errorf("parse auto_price_sync_interval: %w", err)
+		}
+		if interval <= 0 {
+			return Config{}, fmt.Errorf("auto_price_sync_interval must be between %s and %s", minAutoPriceSyncInterval, maxAutoPriceSyncInterval)
+		}
+		cfg.AutoPriceSyncInterval = interval
+	}
 	return normalizeConfig(cfg)
 }
 
@@ -112,6 +135,12 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.ResponseCompressionMinBytes < 0 || cfg.ResponseCompressionMinBytes > maxResponseCompressionMinBytes {
 		return Config{}, fmt.Errorf("response_compression_min_bytes must be between 0 and %d", maxResponseCompressionMinBytes)
+	}
+	if cfg.AutoPriceSyncInterval == 0 {
+		cfg.AutoPriceSyncInterval = defaultAutoPriceSyncInterval
+	}
+	if cfg.AutoPriceSyncInterval < minAutoPriceSyncInterval || cfg.AutoPriceSyncInterval > maxAutoPriceSyncInterval {
+		return Config{}, fmt.Errorf("auto_price_sync_interval must be between %s and %s", minAutoPriceSyncInterval, maxAutoPriceSyncInterval)
 	}
 	absolute, err := filepath.Abs(filepath.Clean(cfg.DataPath))
 	if err != nil {

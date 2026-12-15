@@ -1391,3 +1391,75 @@ func TestRecoverInterruptedRestoreDropsRollbackWhenLiveExists(t *testing.T) {
 		t.Fatalf("stale rollback file still present: %v", err)
 	}
 }
+
+
+func TestObservedModelsIncludesAliases(t *testing.T) {
+	config := testConfig(t)
+	config.SyncOnRecord = true
+	store, err := openStore(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "openai", Model: "gpt-5.6-sol", Alias: "my-fast-alias"},
+		RequestedAt: time.Now().UTC(),
+		Counters:    Counters{Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	models, err := store.ObservedModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || models[0] != "gpt-5.6-sol" || models[1] != "my-fast-alias" {
+		t.Fatalf("observed models = %+v", models)
+	}
+}
+
+func TestSavePriceBookMergeExplicitDeleteAndOptimisticLock(t *testing.T) {
+	config := testConfig(t)
+	store, err := openStore(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	book, err := store.ApplyModelPriceSync(map[string]ModelPrice{
+		"keep-synced":   {Input: 1, Output: 2, Source: priceSourceModelsDev, CatalogProvider: "openai", CatalogModel: "keep-synced"},
+		"delete-synced": {Input: 3, Output: 4, Source: priceSourceModelsDev, CatalogProvider: "openai", CatalogModel: "delete-synced"},
+	}, defaultPriceSyncSettings(), PriceSyncMetadata{Observed: 2, Matched: 2, CompletedAt: time.Now().UTC()}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staleRev := uint64(0)
+	if _, err := store.SavePriceBookWithOptions(map[string]ModelPrice{"new-manual": {Input: 5}}, nil, PriceSaveOptions{
+		Merge:            true,
+		ExpectedRevision: &staleRev,
+	}); err == nil || errorHTTPStatus(err) != 409 {
+		t.Fatalf("stale revision save error = %v, want 409", err)
+	}
+
+	currentRev := book.Revision
+	merged, err := store.SavePriceBookWithOptions(map[string]ModelPrice{
+		"new-manual": {Input: 5, Output: 6},
+	}, nil, PriceSaveOptions{
+		Merge:            true,
+		Deleted:          []string{"delete-synced"},
+		ExpectedRevision: &currentRev,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := merged.Prices["keep-synced"]; !ok {
+		t.Fatalf("untouched synced model was dropped during merge save: %+v", merged.Prices)
+	}
+	if _, ok := merged.Prices["delete-synced"]; ok {
+		t.Fatalf("explicitly deleted model survived merge save: %+v", merged.Prices)
+	}
+	if merged.Prices["new-manual"].Input != 5 || merged.Prices["new-manual"].Source != priceSourceManual {
+		t.Fatalf("merged manual model = %+v", merged.Prices["new-manual"])
+	}
+}

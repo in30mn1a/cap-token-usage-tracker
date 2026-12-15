@@ -93,9 +93,16 @@ type priceQueryResult struct {
 	response ModelPricesResponse
 	err      error
 }
+type PriceSaveOptions struct {
+	Merge            bool
+	Deleted          []string
+	ExpectedRevision *uint64
+}
+
 type savePricesCommand struct {
 	prices   map[string]ModelPrice
 	settings *PriceSyncSettings
+	options  PriceSaveOptions
 	resp     chan priceQueryResult
 }
 type syncPricesCommand struct {
@@ -103,6 +110,7 @@ type syncPricesCommand struct {
 	settings         PriceSyncSettings
 	metadata         PriceSyncMetadata
 	expectedRevision uint64
+	skipNoOp         bool
 	resp             chan priceQueryResult
 }
 type observedModelsCommand struct {
@@ -465,10 +473,19 @@ func (s *Store) SaveModelPrices(prices map[string]ModelPrice) (map[string]ModelP
 }
 
 func (s *Store) SavePriceBook(prices map[string]ModelPrice, settings *PriceSyncSettings) (ModelPricesResponse, error) {
+	return s.SavePriceBookWithOptions(prices, settings, PriceSaveOptions{})
+}
+
+func (s *Store) SavePriceBookWithOptions(prices map[string]ModelPrice, settings *PriceSyncSettings, options PriceSaveOptions) (ModelPricesResponse, error) {
 	normalized, err := normalizeModelPrices(cloneModelPrices(prices))
 	if err != nil {
 		return ModelPricesResponse{}, withStatus(400, "%v", err)
 	}
+	deleted, err := normalizeDeletedModelNames(options.Deleted)
+	if err != nil {
+		return ModelPricesResponse{}, withStatus(400, "%v", err)
+	}
+	options.Deleted = deleted
 	if settings != nil {
 		normalizedSettings, err := normalizePriceSyncSettings(*settings)
 		if err != nil {
@@ -477,14 +494,41 @@ func (s *Store) SavePriceBook(prices map[string]ModelPrice, settings *PriceSyncS
 		settings = &normalizedSettings
 	}
 	resp := make(chan priceQueryResult, 1)
-	if err := s.send(savePricesCommand{prices: normalized, settings: settings, resp: resp}); err != nil {
+	if err := s.send(savePricesCommand{prices: normalized, settings: settings, options: options, resp: resp}); err != nil {
 		return ModelPricesResponse{}, err
 	}
 	result := <-resp
 	return result.response, result.err
 }
 
+func normalizeDeletedModelNames(input []string) ([]string, error) {
+	if len(input) > maxModelPriceEntries {
+		return nil, fmt.Errorf("deleted model prices must contain at most %d entries", maxModelPriceEntries)
+	}
+	seen := make(map[string]struct{}, len(input))
+	result := make([]string, 0, len(input))
+	for _, raw := range input {
+		model := strings.TrimSpace(raw)
+		if model == "" {
+			continue
+		}
+		if !utf8.ValidString(model) || utf8.RuneCountInString(model) > maxDimensionRunes {
+			return nil, fmt.Errorf("deleted model price name %q is invalid or too long", model)
+		}
+		if _, exists := seen[model]; exists {
+			continue
+		}
+		seen[model] = struct{}{}
+		result = append(result, model)
+	}
+	return result, nil
+}
+
 func (s *Store) ApplyModelPriceSync(prices map[string]ModelPrice, settings PriceSyncSettings, metadata PriceSyncMetadata, expectedRevision uint64) (ModelPricesResponse, error) {
+	return s.ApplyModelPriceSyncWithOptions(prices, settings, metadata, expectedRevision, false)
+}
+
+func (s *Store) ApplyModelPriceSyncWithOptions(prices map[string]ModelPrice, settings PriceSyncSettings, metadata PriceSyncMetadata, expectedRevision uint64, skipNoOp bool) (ModelPricesResponse, error) {
 	normalized, err := normalizeModelPrices(prices)
 	if err != nil {
 		return ModelPricesResponse{}, withStatus(400, "%v", err)
@@ -494,7 +538,7 @@ func (s *Store) ApplyModelPriceSync(prices map[string]ModelPrice, settings Price
 		return ModelPricesResponse{}, withStatus(400, "%v", err)
 	}
 	resp := make(chan priceQueryResult, 1)
-	if err := s.send(syncPricesCommand{prices: normalized, settings: normalizedSettings, metadata: metadata, expectedRevision: expectedRevision, resp: resp}); err != nil {
+	if err := s.send(syncPricesCommand{prices: normalized, settings: normalizedSettings, metadata: metadata, expectedRevision: expectedRevision, skipNoOp: skipNoOp, resp: resp}); err != nil {
 		return ModelPricesResponse{}, err
 	}
 	result := <-resp
@@ -694,10 +738,10 @@ func (s *Store) run(actor *storeActor) {
 			case priceQueryCommand:
 				item.resp <- priceQueryResult{response: actor.priceBookResponse()}
 			case savePricesCommand:
-				response, err := actor.saveModelPrices(item.prices, item.settings)
+				response, err := actor.saveModelPrices(item.prices, item.settings, item.options)
 				item.resp <- priceQueryResult{response: response, err: err}
 			case syncPricesCommand:
-				response, err := actor.applyModelPriceSync(item.prices, item.settings, item.metadata, item.expectedRevision)
+				response, err := actor.applyModelPriceSync(item.prices, item.settings, item.metadata, item.expectedRevision, item.skipNoOp)
 				item.resp <- priceQueryResult{response: response, err: err}
 			case observedModelsCommand:
 				if err := actor.flushPending(item.now); err != nil {
@@ -2263,20 +2307,40 @@ func (a *storeActor) priceBookResponse() ModelPricesResponse {
 	}
 }
 
-func (a *storeActor) saveModelPrices(prices map[string]ModelPrice, settings *PriceSyncSettings) (ModelPricesResponse, error) {
-	next := make(map[string]ModelPrice, len(prices))
+func (a *storeActor) saveModelPrices(prices map[string]ModelPrice, settings *PriceSyncSettings, options PriceSaveOptions) (ModelPricesResponse, error) {
+	if options.ExpectedRevision != nil && *options.ExpectedRevision != a.priceRevision {
+		return ModelPricesResponse{}, withStatus(409, "model prices changed since loaded; reload and try again")
+	}
+	var next map[string]ModelPrice
+	if options.Merge {
+		next = cloneModelPrices(a.modelPrices)
+		for _, model := range options.Deleted {
+			delete(next, model)
+		}
+	} else {
+		next = make(map[string]ModelPrice, len(prices))
+	}
 	now := time.Now().UTC()
 	for model, price := range prices {
 		current, exists := a.modelPrices[model]
-		if exists && current.Source == priceSourceModelsDev && sameEditableModelPrice(current, price) {
-			next[model] = current
-			continue
+		if exists && sameEditableModelPrice(current, price) {
+			if current.Source == priceSourceModelsDev {
+				next[model] = current
+				continue
+			}
+			if options.Merge && current.Source == priceSourceManual {
+				next[model] = current
+				continue
+			}
 		}
 		price.Source = priceSourceManual
 		price.CatalogProvider = ""
 		price.CatalogModel = ""
 		price.UpdatedAt = now
 		next[model] = price
+	}
+	if len(next) > maxModelPriceEntries {
+		return ModelPricesResponse{}, withStatus(400, "model prices must contain at most %d entries", maxModelPriceEntries)
 	}
 	nextSettings := a.priceSyncSettings
 	if settings != nil {
@@ -2295,7 +2359,7 @@ func (a *storeActor) saveModelPrices(prices map[string]ModelPrice, settings *Pri
 	return a.priceBookResponse(), nil
 }
 
-func (a *storeActor) applyModelPriceSync(prices map[string]ModelPrice, settings PriceSyncSettings, metadata PriceSyncMetadata, expectedRevision uint64) (ModelPricesResponse, error) {
+func (a *storeActor) applyModelPriceSync(prices map[string]ModelPrice, settings PriceSyncSettings, metadata PriceSyncMetadata, expectedRevision uint64, skipNoOp bool) (ModelPricesResponse, error) {
 	if a.priceRevision != expectedRevision {
 		return ModelPricesResponse{}, withStatus(409, "model prices changed while synchronization was running")
 	}
@@ -2303,6 +2367,7 @@ func (a *storeActor) applyModelPriceSync(prices map[string]ModelPrice, settings 
 	metadata.Created = 0
 	metadata.Updated = 0
 	metadata.SkippedManual = 0
+	changed := 0
 	for model, price := range prices {
 		current, exists := next[model]
 		if exists && current.Source != priceSourceModelsDev {
@@ -2311,10 +2376,20 @@ func (a *storeActor) applyModelPriceSync(prices map[string]ModelPrice, settings 
 		}
 		if exists {
 			metadata.Updated++
+			if !sameModelPrice(current, price) {
+				changed++
+			}
 		} else {
 			metadata.Created++
+			changed++
 		}
 		next[model] = price
+	}
+	if skipNoOp && metadata.Created == 0 && changed == 0 && samePriceSyncSettings(a.priceSyncSettings, settings) {
+		return a.priceBookResponse(), nil
+	}
+	if len(next) > maxModelPriceEntries {
+		return ModelPricesResponse{}, withStatus(400, "model prices must contain at most %d entries", maxModelPriceEntries)
 	}
 	metadata.Source = priceSourceModelsDev
 	metadata.CompletedAt = metadata.CompletedAt.UTC()
@@ -2382,10 +2457,20 @@ func (a *storeActor) persistPriceBook(prices map[string]ModelPrice, settings Pri
 
 func (a *storeActor) observedModels(now time.Time) []string {
 	seen := make(map[string]struct{})
+	add := func(raw string) {
+		if model := strings.TrimSpace(raw); model != "" {
+			seen[model] = struct{}{}
+		}
+	}
 	cutoff := retentionCutoff(a.config, now)
 	for _, dimensions := range a.data.retainedDimensionsSince(cutoff) {
-		if model := strings.TrimSpace(dimensions.Model); model != "" {
-			seen[model] = struct{}{}
+		add(dimensions.Model)
+		add(dimensions.Alias)
+	}
+	for _, request := range a.pendingRequests {
+		if request.Time.UTC().Unix() >= cutoff {
+			add(request.Model)
+			add(request.Alias)
 		}
 	}
 	models := make([]string, 0, len(seen))

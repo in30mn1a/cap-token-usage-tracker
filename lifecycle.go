@@ -46,9 +46,20 @@ type pluginRuntime struct {
 	apiKeyGenerations map[uint64]APIKeyCryptoGeneration
 	routes            registeredRoutes
 	modelsDevFetcher  *modelsDevFetcher
+	modelsDevCache    *modelsDevCatalogCache
 	exchangeRates     *exchangeRateService
 	authResolver      *authIdentityResolver
 	priceSyncing      bool
+	priceLookupMu     sync.RWMutex
+	priceLookupLoaded bool
+	priceLookupEpoch  uint64
+	priceLookupRev    uint64
+	priceResolver     modelPriceResolver
+	priceSettingsSig  string
+	storeEpoch        uint64
+	autoSyncMu        sync.Mutex
+	autoSync          *autoPriceSyncWorker
+	autoSyncDebounce  time.Duration
 	fullModeMu        sync.Mutex
 	fullModeSessions  map[[32]byte]fullModeSession
 	fullModeUploads   map[string]fullModeUpload
@@ -106,11 +117,12 @@ func (r *pluginRuntime) applyConfig(config Config) error {
 
 	if current != nil && currentConfig.DataPath == config.DataPath {
 		r.mu.Lock()
-		defer r.mu.Unlock()
 		if r.store != current || r.config.DataPath != config.DataPath {
+			r.mu.Unlock()
 			return errors.New("plugin storage changed during reconfiguration")
 		}
 		if err := current.ReconfigureWithCrypto(config, crypto); err != nil {
+			r.mu.Unlock()
 			return err
 		}
 		generation, generations := current.APIKeyCryptoState()
@@ -118,6 +130,8 @@ func (r *pluginRuntime) applyConfig(config Config) error {
 		r.crypto = crypto
 		r.apiKeyGeneration = generation
 		r.apiKeyGenerations = generations
+		r.mu.Unlock()
+		r.restartAutoPriceSync(config)
 		return nil
 	}
 
@@ -125,23 +139,29 @@ func (r *pluginRuntime) applyConfig(config Config) error {
 	if err != nil {
 		return err
 	}
+	r.stopAutoPriceSync()
 	r.mu.Lock()
 	old := r.store
 	r.store = next
+	r.storeEpoch++
 	r.config = config
 	r.crypto = crypto
 	r.apiKeyGeneration, r.apiKeyGenerations = next.APIKeyCryptoState()
 	r.mu.Unlock()
+	r.resetPriceLookupCache()
+	r.clearModelsDevUnmatched()
 	r.fullModeMu.Lock()
 	r.fullModeSessions = nil
 	r.fullModeUploads = nil
 	r.fullModeMu.Unlock()
+	var closeErr error
 	if old != nil {
 		if err := old.Close(); err != nil {
-			return fmt.Errorf("close previous store: %w", err)
+			closeErr = fmt.Errorf("close previous store: %w", err)
 		}
 	}
-	return nil
+	r.restartAutoPriceSync(config)
+	return closeErr
 }
 
 func (r *pluginRuntime) handleUsage(raw []byte) (map[string]any, error) {
@@ -151,8 +171,8 @@ func (r *pluginRuntime) handleUsage(raw []byte) (map[string]any, error) {
 	}
 	r.resolveUsageIdentity(&usage)
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	if r.store == nil {
+		r.mu.RUnlock()
 		return nil, withStatus(503, "plugin storage is not initialized")
 	}
 	crypto := r.crypto
@@ -163,11 +183,13 @@ func (r *pluginRuntime) handleUsage(raw []byte) (map[string]any, error) {
 	plainKey := usage.Dimensions.APIKey
 	if plainKey != "" && crypto.enabled {
 		if generation == 0 {
+			r.mu.RUnlock()
 			return nil, errors.New("API key tracking has no active crypto generation")
 		}
 		fingerprint := apiKeyFingerprint(plainKey, crypto.indexKey)
 		ciphertext, err := encryptAPIKeyForGeneration(crypto, plainKey, fingerprint, generation)
 		if err != nil {
+			r.mu.RUnlock()
 			return nil, fmt.Errorf("encrypt api key: %w", err)
 		}
 		usage.Dimensions.APIKeyHash = fingerprint
@@ -184,8 +206,11 @@ func (r *pluginRuntime) handleUsage(raw []byte) (map[string]any, error) {
 		}
 	}
 	if err := r.store.Record(usage); err != nil {
+		r.mu.RUnlock()
 		return nil, err
 	}
+	r.mu.RUnlock()
+	r.maybeScheduleAutoPriceSyncForUsage(usage.Dimensions.Model, usage.Dimensions.Alias)
 	return map[string]any{}, nil
 }
 
@@ -193,9 +218,11 @@ func (r *pluginRuntime) shutdown() error {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 
+	r.stopAutoPriceSync()
 	r.mu.Lock()
 	store := r.store
 	r.store = nil
+	r.storeEpoch++
 	r.config = Config{}
 	r.crypto = cryptoContext{}
 	r.apiKeyGeneration = 0
@@ -204,6 +231,10 @@ func (r *pluginRuntime) shutdown() error {
 	r.exchangeRates = nil
 	r.authResolver = nil
 	r.mu.Unlock()
+	r.autoSyncMu.Lock()
+	r.modelsDevCache = nil
+	r.autoSyncMu.Unlock()
+	r.resetPriceLookupCache()
 	r.fullModeMu.Lock()
 	r.fullModeSessions = nil
 	r.fullModeUploads = nil
@@ -275,6 +306,8 @@ func pluginRegistration(schemaVersion uint32) registration {
 				{Name: "api_key_secret", Type: pluginapi.ConfigFieldTypeString, Description: "Secret for API-key encryption and keyed fingerprints. Defaults to 123456; set a custom value of at least 32 bytes for protection against database disclosure. Empty disables API-key tracking. Changing the value starts a new crypto generation while preserving historical records."},
 				{Name: "response_compression", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Compress eligible public dashboard HTML and JSON responses with gzip when supported by the client. Defaults to true."},
 				{Name: "response_compression_min_bytes", Type: pluginapi.ConfigFieldTypeInteger, Description: "Minimum eligible public response size in bytes before gzip compression. Defaults to 1024; range 0-16777216."},
+				{Name: "auto_price_sync", Type: pluginapi.ConfigFieldTypeBoolean, Description: "Automatically synchronize observed model prices from models.dev on startup, when new unpriced models appear, and periodically. Manual prices are never overwritten. Defaults to true."},
+				{Name: "auto_price_sync_interval", Type: pluginapi.ConfigFieldTypeString, Description: "Interval for periodic automatic models.dev price synchronization (5m-168h). Defaults to 6h."},
 			},
 		},
 		Capabilities: registrationCapabilities{UsagePlugin: true, ManagementAPI: true},

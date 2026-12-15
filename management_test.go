@@ -785,3 +785,114 @@ func TestAPIKeyIdentitiesFromRequestRejectsRepeatedHashes(t *testing.T) {
 		t.Fatalf("repeated hash error = %v", err)
 	}
 }
+
+
+func TestSyncPricesHTTPAllowsEmptyModelsAndIncludeObserved(t *testing.T) {
+	config := testConfig(t)
+	config.SyncOnRecord = true
+	store, err := openStore(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &pluginRuntime{
+		store:  store,
+		config: config,
+		routes: registeredRoutes{
+			pluginID:      "test",
+			pricesPath:    "/v0/management/plugins/test/prices",
+			priceSyncPath: "/v0/management/plugins/test/prices/sync",
+		},
+	}
+	defer runtime.shutdown()
+
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "openai", Model: "observed-model", Alias: "observed-alias"},
+		RequestedAt: time.Now().UTC(),
+		Counters:    Counters{Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"openai":{"models":{"observed-model":{"cost":{"input":1,"output":2}},"observed-alias":{"cost":{"input":3,"output":4}},"cli-only":{"cost":{"input":5,"output":6}}}}}`))
+	}))
+	defer server.Close()
+	runtime.modelsDevFetcher = &modelsDevFetcher{client: server.Client(), url: server.URL}
+
+	// Empty models array with include_observed=true syncs observed models (both Model and Alias) without requiring /v1/models.
+	rawEmpty, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method:  http.MethodPost,
+		Path:    runtime.routes.priceSyncPath,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Body:    []byte(`{"source":"models.dev","models":[],"include_observed":true}`),
+	})
+	resp, err := runtime.handleManagement(rawEmpty)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty-models sync = %+v, err=%v", resp, err)
+	}
+	var book ModelPricesResponse
+	if err := json.Unmarshal(resp.Body, &book); err != nil {
+		t.Fatal(err)
+	}
+	if book.Prices["observed-model"].Input != 1 || book.Prices["observed-alias"].Input != 3 {
+		t.Fatalf("observed models were not synced: %+v", book.Prices)
+	}
+
+	// include_observed=true merges CLI models and observed models.
+	rawMerge, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method:  http.MethodPost,
+		Path:    runtime.routes.priceSyncPath,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Body:    []byte(`{"source":"models.dev","models":["cli-only"],"include_observed":true}`),
+	})
+	resp, err = runtime.handleManagement(rawMerge)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("include_observed sync = %+v, err=%v", resp, err)
+	}
+	book = ModelPricesResponse{}
+	if err := json.Unmarshal(resp.Body, &book); err != nil {
+		t.Fatal(err)
+	}
+	if book.Prices["cli-only"].Input != 5 || book.Prices["observed-model"].Input != 1 {
+		t.Fatalf("merged sync missing models: %+v", book.Prices)
+	}
+
+	// Merge save preserves untouched synced prices, deletes only explicit deletions, and guards expected_revision.
+	rawSaveStale, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method:  http.MethodPut,
+		Path:    runtime.routes.pricesPath,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Body:    []byte(`{"merge":true,"expected_revision":0,"prices":{"manual-only":{"input":7}}}`),
+	})
+	resp, err = runtime.handleManagement(rawSaveStale)
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale expected_revision status = %d body=%s err=%v", resp.StatusCode, resp.Body, err)
+	}
+
+	saveBody, _ := json.Marshal(map[string]any{
+		"merge":             true,
+		"expected_revision": book.Revision,
+		"prices":            map[string]any{"manual-only": map[string]any{"input": 7}},
+		"deleted":           []string{"observed-alias"},
+	})
+	rawSaveOK, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method:  http.MethodPut,
+		Path:    runtime.routes.pricesPath,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Body:    saveBody,
+	})
+	resp, err = runtime.handleManagement(rawSaveOK)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge save status = %d body=%s err=%v", resp.StatusCode, resp.Body, err)
+	}
+	book = ModelPricesResponse{}
+	if err := json.Unmarshal(resp.Body, &book); err != nil {
+		t.Fatal(err)
+	}
+	if book.Prices["observed-model"].Input != 1 || book.Prices["cli-only"].Input != 5 || book.Prices["manual-only"].Input != 7 {
+		t.Fatalf("merge save lost untouched or added models: %+v", book.Prices)
+	}
+	if _, deleted := book.Prices["observed-alias"]; deleted {
+		t.Fatalf("explicitly deleted model still present: %+v", book.Prices)
+	}
+}

@@ -97,9 +97,11 @@ type ModelPricesResponse struct {
 
 func defaultPriceSyncSettings() PriceSyncSettings {
 	return PriceSyncSettings{
-		ProviderPriority: []string{"openai", "google", "anthropic"},
+		ProviderPriority: []string{"openai", "google", "anthropic", "deepseek", "xai", "mistral", "openrouter"},
 		IgnoredSuffixes: []string{
-			"-thinking", "-preview", "-high", "-low", "(thinking)", "(xhigh)", "(high)", "(low)",
+			"-thinking", "-preview", "-high", "-low", "-medium", "-xhigh",
+			"(thinking)", "(xhigh)", "(high)", "(low)",
+			":free", ":online", ":nitro", ":thinking",
 		},
 	}
 }
@@ -341,6 +343,37 @@ func sameEditableModelPrice(left, right ModelPrice) bool {
 			if leftSchedule.ContextTiers[index] != rightSchedule.ContextTiers[index] {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+func sameModelPrice(left, right ModelPrice) bool {
+	return sameEditableModelPrice(left, right) &&
+		left.Source == right.Source &&
+		left.CatalogProvider == right.CatalogProvider &&
+		left.CatalogModel == right.CatalogModel
+}
+
+func samePriceSyncSettings(left, right PriceSyncSettings) bool {
+	if len(left.ProviderPriority) != len(right.ProviderPriority) ||
+		len(left.IgnoredSuffixes) != len(right.IgnoredSuffixes) ||
+		len(left.Mappings) != len(right.Mappings) {
+		return false
+	}
+	for index := range left.ProviderPriority {
+		if left.ProviderPriority[index] != right.ProviderPriority[index] {
+			return false
+		}
+	}
+	for index := range left.IgnoredSuffixes {
+		if left.IgnoredSuffixes[index] != right.IgnoredSuffixes[index] {
+			return false
+		}
+	}
+	for index := range left.Mappings {
+		if left.Mappings[index] != right.Mappings[index] {
+			return false
 		}
 	}
 	return true

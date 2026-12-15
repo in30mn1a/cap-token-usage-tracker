@@ -12,16 +12,51 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 const (
-	modelsDevCatalogURL      = "https://models.dev/api.json"
-	modelsDevRequestTimeout  = 15 * time.Second
-	modelsDevMaxResponseSize = 16 << 20
-	modelsDevMaxModels       = 20_000
+	modelsDevCatalogURL       = "https://models.dev/api.json"
+	modelsDevRequestTimeout   = 15 * time.Second
+	modelsDevMaxResponseSize  = 16 << 20
+	modelsDevMaxModels        = 20_000
+	modelsDevCatalogFreshTTL  = 6 * time.Hour
+	modelsDevRetryBackoff     = 5 * time.Minute
+	modelsDevNewModelDebounce = 2 * time.Second
 )
+
+type priceSyncOptions struct {
+	IncludeObserved bool
+	UseCache        bool
+	SkipNoOp        bool
+	ForceRefresh    bool
+}
+
+type modelsDevCatalogCache struct {
+	mu                 sync.Mutex
+	catalog            map[string]modelsDevProvider
+	catalogURL         string
+	fetchedAt          time.Time
+	freshUntil         time.Time
+	retryAfter         time.Time
+	lastError          error
+	unmatched          map[string]struct{}
+	unmatchedCatalogAt time.Time
+	unmatchedSettings  string
+}
+
+type autoPriceSyncTrigger struct {
+	immediate    bool
+	forceRefresh bool
+}
+
+type autoPriceSyncWorker struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	wake   chan autoPriceSyncTrigger
+}
 
 type modelsDevFetcher struct {
 	client *http.Client
@@ -94,7 +129,379 @@ type modelsDevMatchResult struct {
 	Unmatched int
 }
 
+func (c *modelsDevCatalogCache) get(ctx context.Context, fetcher *modelsDevFetcher, forceRefresh bool, now time.Time) (map[string]modelsDevProvider, time.Time, error) {
+	if fetcher == nil {
+		fetcher = newModelsDevFetcher()
+	}
+	c.mu.Lock()
+	if c.catalogURL != "" && c.catalogURL != fetcher.url {
+		c.catalog = nil
+		c.fetchedAt = time.Time{}
+		c.freshUntil = time.Time{}
+		c.retryAfter = time.Time{}
+		c.lastError = nil
+		c.unmatched = nil
+		c.unmatchedCatalogAt = time.Time{}
+		c.unmatchedSettings = ""
+	}
+	if !forceRefresh && c.catalog != nil && now.Before(c.freshUntil) {
+		catalog, fetchedAt := c.catalog, c.fetchedAt
+		c.mu.Unlock()
+		return catalog, fetchedAt, nil
+	}
+	if !forceRefresh && c.lastError != nil && now.Before(c.retryAfter) {
+		if c.catalog != nil {
+			catalog, fetchedAt := c.catalog, c.fetchedAt
+			c.mu.Unlock()
+			return catalog, fetchedAt, nil
+		}
+		err := c.lastError
+		c.mu.Unlock()
+		return nil, time.Time{}, err
+	}
+	c.mu.Unlock()
+
+	catalog, err := fetcher.fetch(ctx)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.catalog = catalog
+		c.catalogURL = fetcher.url
+		c.fetchedAt = now
+		c.freshUntil = now.Add(modelsDevCatalogFreshTTL)
+		c.retryAfter = time.Time{}
+		c.lastError = nil
+		c.unmatched = nil
+		c.unmatchedCatalogAt = time.Time{}
+		c.unmatchedSettings = ""
+		return catalog, now, nil
+	}
+	if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+		return nil, time.Time{}, err
+	}
+	c.catalogURL = fetcher.url
+	c.retryAfter = now.Add(modelsDevRetryBackoff)
+	c.lastError = err
+	if !forceRefresh && c.catalog != nil {
+		return c.catalog, c.fetchedAt, nil
+	}
+	return nil, time.Time{}, err
+}
+
+func (c *modelsDevCatalogCache) shouldSkipAutoSync(comparisons []string, settingsSig string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	inBackoff := c.lastError != nil && now.Before(c.retryAfter)
+	if inBackoff && c.catalog == nil {
+		return true
+	}
+	if c.catalog == nil || (!now.Before(c.freshUntil) && !inBackoff) || c.unmatchedSettings != settingsSig {
+		return false
+	}
+	for _, comparison := range comparisons {
+		if comparison == "" {
+			continue
+		}
+		if _, ok := c.unmatched[comparison]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *modelsDevCatalogCache) recordUnmatched(models []string, matched map[string]ModelPrice, settings PriceSyncSettings, catalogAt time.Time) {
+	if catalogAt.IsZero() {
+		return
+	}
+	sig := priceSyncSettingsSignature(settings)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.unmatchedCatalogAt != catalogAt || c.unmatchedSettings != sig {
+		c.unmatched = make(map[string]struct{})
+		c.unmatchedCatalogAt = catalogAt
+		c.unmatchedSettings = sig
+	}
+	for _, model := range models {
+		if _, ok := matched[model]; ok {
+			continue
+		}
+		if comp := comparisonModelName(model, settings); comp != "" {
+			c.unmatched[comp] = struct{}{}
+		}
+	}
+}
+
+func (c *modelsDevCatalogCache) clearUnmatched() {
+	c.mu.Lock()
+	c.unmatched = nil
+	c.unmatchedCatalogAt = time.Time{}
+	c.unmatchedSettings = ""
+	c.mu.Unlock()
+}
+
+func priceSyncSettingsSignature(settings PriceSyncSettings) string {
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func (r *pluginRuntime) ensureModelsDevCache() *modelsDevCatalogCache {
+	r.autoSyncMu.Lock()
+	defer r.autoSyncMu.Unlock()
+	if r.modelsDevCache == nil {
+		r.modelsDevCache = &modelsDevCatalogCache{}
+	}
+	return r.modelsDevCache
+}
+
+func (r *pluginRuntime) clearModelsDevUnmatched() {
+	r.autoSyncMu.Lock()
+	cache := r.modelsDevCache
+	r.autoSyncMu.Unlock()
+	if cache != nil {
+		cache.clearUnmatched()
+	}
+}
+
+func (r *pluginRuntime) updatePriceLookupCache(epoch uint64, book ModelPricesResponse) {
+	resolver := newModelPriceResolver(book.Prices, book.SyncSettings)
+	sig := priceSyncSettingsSignature(resolver.settings)
+	r.priceLookupMu.Lock()
+	defer r.priceLookupMu.Unlock()
+	if r.priceLookupLoaded {
+		if epoch < r.priceLookupEpoch {
+			return
+		}
+		if epoch == r.priceLookupEpoch && book.Revision < r.priceLookupRev {
+			return
+		}
+	}
+	r.priceLookupLoaded = true
+	r.priceLookupEpoch = epoch
+	r.priceLookupRev = book.Revision
+	r.priceResolver = resolver
+	r.priceSettingsSig = sig
+}
+
+func (r *pluginRuntime) resetPriceLookupCache() {
+	r.priceLookupMu.Lock()
+	r.priceLookupLoaded = false
+	r.priceLookupEpoch = 0
+	r.priceLookupRev = 0
+	r.priceResolver = modelPriceResolver{}
+	r.priceSettingsSig = ""
+	r.priceLookupMu.Unlock()
+}
+
+func (r *pluginRuntime) autoPriceSyncRunning() bool {
+	r.autoSyncMu.Lock()
+	running := r.autoSync != nil
+	r.autoSyncMu.Unlock()
+	return running
+}
+
+func (r *pluginRuntime) restartAutoPriceSync(config Config) {
+	r.stopAutoPriceSync()
+	if !config.AutoPriceSync {
+		return
+	}
+	r.mu.RLock()
+	store := r.store
+	epoch := r.storeEpoch
+	debounce := r.autoSyncDebounce
+	r.mu.RUnlock()
+	if store == nil {
+		return
+	}
+	if book, err := store.QueryPriceBook(); err == nil {
+		r.updatePriceLookupCache(epoch, book)
+	}
+	interval := config.AutoPriceSyncInterval
+	if interval <= 0 {
+		interval = defaultAutoPriceSyncInterval
+	}
+	if debounce <= 0 {
+		debounce = modelsDevNewModelDebounce
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	worker := &autoPriceSyncWorker{
+		cancel: cancel,
+		done:   make(chan struct{}),
+		wake:   make(chan autoPriceSyncTrigger, 1),
+	}
+	r.autoSyncMu.Lock()
+	r.autoSync = worker
+	r.autoSyncMu.Unlock()
+
+	go r.runAutoPriceSyncLoop(ctx, worker, interval, debounce)
+}
+
+func (r *pluginRuntime) stopAutoPriceSync() {
+	r.autoSyncMu.Lock()
+	worker := r.autoSync
+	r.autoSync = nil
+	r.autoSyncMu.Unlock()
+	if worker == nil {
+		return
+	}
+	worker.cancel()
+	<-worker.done
+}
+
+func (r *pluginRuntime) triggerAutoPriceSync(immediate, forceRefresh bool) {
+	r.autoSyncMu.Lock()
+	worker := r.autoSync
+	r.autoSyncMu.Unlock()
+	if worker == nil {
+		return
+	}
+	trigger := autoPriceSyncTrigger{immediate: immediate, forceRefresh: forceRefresh}
+	select {
+	case worker.wake <- trigger:
+	default:
+		if immediate || forceRefresh {
+			select {
+			case existing := <-worker.wake:
+				trigger.immediate = trigger.immediate || existing.immediate
+				trigger.forceRefresh = trigger.forceRefresh || existing.forceRefresh
+			default:
+			}
+			select {
+			case worker.wake <- trigger:
+			default:
+			}
+		}
+	}
+}
+
+func (r *pluginRuntime) maybeScheduleAutoPriceSyncForUsage(model, alias string) {
+	if !r.autoPriceSyncRunning() {
+		return
+	}
+	model = strings.TrimSpace(model)
+	alias = strings.TrimSpace(alias)
+	if model == "" && alias == "" {
+		return
+	}
+	r.priceLookupMu.RLock()
+	loaded := r.priceLookupLoaded
+	resolver := r.priceResolver
+	settingsSig := r.priceSettingsSig
+	r.priceLookupMu.RUnlock()
+
+	if loaded {
+		if model != "" {
+			if _, ok := resolver.resolve(model); ok {
+				return
+			}
+		}
+		if alias != "" {
+			if _, ok := resolver.resolve(alias); ok {
+				return
+			}
+		}
+		cache := r.ensureModelsDevCache()
+		now := nowUTC()
+		comparisons := make([]string, 0, 2)
+		if model != "" {
+			comparisons = append(comparisons, comparisonModelName(model, resolver.settings))
+		}
+		if alias != "" {
+			comparisons = append(comparisons, comparisonModelName(alias, resolver.settings))
+		}
+		if cache.shouldSkipAutoSync(comparisons, settingsSig, now) {
+			return
+		}
+	}
+	r.triggerAutoPriceSync(false, false)
+}
+
+func (r *pluginRuntime) runAutoPriceSyncLoop(ctx context.Context, worker *autoPriceSyncWorker, interval, debounce time.Duration) {
+	defer close(worker.done)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var debounceTimer *time.Timer
+	var debounceC <-chan time.Time
+	pendingForceRefresh := false
+	armDebounce := func(forceRefresh bool) {
+		pendingForceRefresh = pendingForceRefresh || forceRefresh
+		if debounceTimer == nil {
+			debounceTimer = time.NewTimer(debounce)
+			debounceC = debounceTimer.C
+		}
+	}
+	stopDebounce := func() {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+			debounceTimer = nil
+			debounceC = nil
+		}
+		pendingForceRefresh = false
+	}
+	defer stopDebounce()
+
+	runOnce := func(forceRefresh bool) {
+		_, err := r.syncModelsDevWithOptions(ctx, nil, nil, priceSyncOptions{
+			IncludeObserved: true,
+			UseCache:        !forceRefresh,
+			SkipNoOp:        true,
+			ForceRefresh:    forceRefresh,
+		})
+		if err != nil && ctx.Err() == nil && errorHTTPStatus(err) == http.StatusConflict {
+			armDebounce(forceRefresh)
+		}
+	}
+
+	// Startup sync prices any existing unpriced observed models immediately;
+	// empty databases skip network I/O completely.
+	runOnce(false)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			stopDebounce()
+			runOnce(true)
+		case trigger := <-worker.wake:
+			if trigger.immediate {
+				force := trigger.forceRefresh || pendingForceRefresh
+				stopDebounce()
+				runOnce(force)
+			} else {
+				armDebounce(trigger.forceRefresh)
+			}
+		case <-debounceC:
+			force := pendingForceRefresh
+			debounceTimer = nil
+			debounceC = nil
+			pendingForceRefresh = false
+			runOnce(force)
+		}
+	}
+}
+
 func (r *pluginRuntime) syncModelsDev(settings *PriceSyncSettings, sourceModels []string) (ModelPricesResponse, error) {
+	return r.syncModelsDevWithOptions(context.Background(), settings, sourceModels, priceSyncOptions{
+		IncludeObserved: false,
+		ForceRefresh:    true,
+	})
+}
+
+func (r *pluginRuntime) syncModelsDevWithOptions(ctx context.Context, settings *PriceSyncSettings, sourceModels []string, opts priceSyncOptions) (ModelPricesResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.priceSyncMu.Lock()
 	if r.priceSyncing {
 		r.priceSyncMu.Unlock()
@@ -110,6 +517,7 @@ func (r *pluginRuntime) syncModelsDev(settings *PriceSyncSettings, sourceModels 
 
 	r.mu.RLock()
 	store := r.store
+	epoch := r.storeEpoch
 	fetcher := r.modelsDevFetcher
 	r.mu.RUnlock()
 	if store == nil {
@@ -126,38 +534,114 @@ func (r *pluginRuntime) syncModelsDev(settings *PriceSyncSettings, sourceModels 
 			return ModelPricesResponse{}, withStatus(http.StatusBadRequest, "%v", err)
 		}
 	}
-	models, err := normalizeSyncModels(sourceModels)
+
+	collectTargets := func(book ModelPricesResponse) ([]string, error) {
+		if !opts.IncludeObserved {
+			return normalizeSyncModels(sourceModels)
+		}
+		observed, obsErr := store.ObservedModels()
+		if obsErr != nil {
+			return nil, obsErr
+		}
+		combined := make([]string, 0, len(sourceModels)+len(observed)+len(book.Prices))
+		combined = append(combined, sourceModels...)
+		combined = append(combined, observed...)
+		for model, price := range book.Prices {
+			if price.Source == priceSourceModelsDev {
+				combined = append(combined, model)
+			}
+		}
+		return normalizeSyncModelsAllowEmpty(combined)
+	}
+
+	models, err := collectTargets(priceBook)
 	if err != nil {
 		return ModelPricesResponse{}, withStatus(http.StatusBadRequest, "%v", err)
 	}
+	if opts.IncludeObserved && len(models) == 0 {
+		if opts.SkipNoOp {
+			r.updatePriceLookupCache(epoch, priceBook)
+			return priceBook, nil
+		}
+		return ModelPricesResponse{}, withStatus(http.StatusBadRequest, "model synchronization requires at least one CLIProxyAPI or observed model")
+	}
+
 	if fetcher == nil {
 		fetcher = newModelsDevFetcher()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), modelsDevRequestTimeout)
+	cache := r.ensureModelsDevCache()
+	fetchCtx, cancel := context.WithTimeout(ctx, modelsDevRequestTimeout)
 	defer cancel()
-	catalog, err := fetcher.fetch(ctx)
+	now := nowUTC()
+	catalog, fetchedAt, err := cache.get(fetchCtx, fetcher, opts.ForceRefresh || !opts.UseCache, now)
 	if err != nil {
 		return ModelPricesResponse{}, publicModelsDevError(err)
 	}
-	now := time.Now().UTC()
-	matched, err := matchModelsDevPrices(catalog, models, activeSettings, now)
+
+	applyOnce := func(book ModelPricesResponse, targetModels []string) (ModelPricesResponse, error) {
+		r.mu.RLock()
+		currentEpoch := r.storeEpoch
+		currentStore := r.store
+		r.mu.RUnlock()
+		if currentEpoch != epoch || currentStore != store {
+			return ModelPricesResponse{}, withStatus(http.StatusConflict, "plugin storage changed while synchronization was running")
+		}
+		currentSettings := book.SyncSettings
+		if settings != nil {
+			currentSettings = activeSettings
+		}
+		appliedAt := nowUTC()
+		matched, matchErr := matchModelsDevPrices(catalog, targetModels, currentSettings, appliedAt)
+		if matchErr != nil {
+			return ModelPricesResponse{}, withStatus(http.StatusBadGateway, "models.dev returned an invalid price catalog")
+		}
+		cache.recordUnmatched(targetModels, matched.Prices, currentSettings, fetchedAt)
+		metadata := PriceSyncMetadata{
+			Source:      priceSourceModelsDev,
+			CompletedAt: appliedAt,
+			Observed:    matched.Observed,
+			Matched:     matched.Matched,
+			Unmatched:   matched.Unmatched,
+		}
+		return store.ApplyModelPriceSyncWithOptions(matched.Prices, currentSettings, metadata, book.Revision, opts.SkipNoOp)
+	}
+
+	updated, err := applyOnce(priceBook, models)
+	if err != nil && opts.SkipNoOp && errorHTTPStatus(err) == http.StatusConflict {
+		r.mu.RLock()
+		sameStore := r.storeEpoch == epoch && r.store == store
+		r.mu.RUnlock()
+		if sameStore {
+			if latestBook, queryErr := store.QueryPriceBook(); queryErr == nil {
+				if latestModels, targetErr := collectTargets(latestBook); targetErr == nil {
+					if len(latestModels) == 0 {
+						r.updatePriceLookupCache(epoch, latestBook)
+						return latestBook, nil
+					}
+					updated, err = applyOnce(latestBook, latestModels)
+				}
+			}
+		}
+	}
 	if err != nil {
-		return ModelPricesResponse{}, withStatus(http.StatusBadGateway, "models.dev returned an invalid price catalog")
+		return ModelPricesResponse{}, err
 	}
-	metadata := PriceSyncMetadata{
-		Source:      priceSourceModelsDev,
-		CompletedAt: now,
-		Observed:    matched.Observed,
-		Matched:     matched.Matched,
-		Unmatched:   matched.Unmatched,
-	}
-	return store.ApplyModelPriceSync(matched.Prices, activeSettings, metadata, priceBook.Revision)
+	r.updatePriceLookupCache(epoch, updated)
+	return updated, nil
 }
 
 func normalizeSyncModels(input []string) ([]string, error) {
-	if len(input) > maxModelPriceEntries {
-		return nil, fmt.Errorf("model synchronization must contain at most %d models", maxModelPriceEntries)
+	models, err := normalizeSyncModelsAllowEmpty(input)
+	if err != nil {
+		return nil, err
 	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("model synchronization requires at least one CLIProxyAPI model")
+	}
+	return models, nil
+}
+
+func normalizeSyncModelsAllowEmpty(input []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(input))
 	models := make([]string, 0, len(input))
 	for _, raw := range input {
@@ -173,9 +657,9 @@ func normalizeSyncModels(input []string) ([]string, error) {
 		}
 		seen[model] = struct{}{}
 		models = append(models, model)
-	}
-	if len(models) == 0 {
-		return nil, fmt.Errorf("model synchronization requires at least one CLIProxyAPI model")
+		if len(models) > maxModelPriceEntries {
+			return nil, fmt.Errorf("model synchronization must contain at most %d models", maxModelPriceEntries)
+		}
 	}
 	sort.Strings(models)
 	return models, nil
@@ -393,24 +877,34 @@ func serviceTierPriceFromModelsDev(cost modelsDevCost) ServiceTierPrice {
 
 func comparisonModelName(value string, settings PriceSyncSettings) string {
 	value = normalizeCatalogName(value)
-	for _, mapping := range settings.Mappings {
-		if value == mapping.Source {
-			value = mapping.Target
-			break
-		}
-	}
-	for {
-		previous := value
-		for _, suffix := range settings.IgnoredSuffixes {
-			if strings.HasSuffix(value, suffix) {
-				value = strings.TrimSpace(strings.TrimSuffix(value, suffix))
-				break
+	applyMapping := func(current string) string {
+		for _, mapping := range settings.Mappings {
+			if current == mapping.Source {
+				return mapping.Target
 			}
 		}
-		if value == previous {
-			return value
+		return current
+	}
+	stripSuffixes := func(current string) string {
+		for {
+			previous := current
+			for _, suffix := range settings.IgnoredSuffixes {
+				if strings.HasSuffix(current, suffix) {
+					current = strings.TrimSpace(strings.TrimSuffix(current, suffix))
+					break
+				}
+			}
+			if current == previous {
+				return current
+			}
 		}
 	}
+	mapped := applyMapping(value)
+	stripped := stripSuffixes(mapped)
+	if remapped := applyMapping(stripped); remapped != stripped {
+		return stripSuffixes(remapped)
+	}
+	return stripped
 }
 
 func normalizeCatalogName(value string) string {

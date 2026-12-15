@@ -534,9 +534,13 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`manualDraftModels=new Set()`,
 		`function addManualModel()`,
 		`function rerenderPricingEditor(excludedName)`,
-		`manualDraftModels.has(name)||input>0`,
+		`manualDraftModels.has(name)||(!hasBaseline&&(input>0`,
 		`if(base.updated_at)value.updated_at=base.updated_at`,
 		`manualDraftModels.clear()`,
+		`pricingBookLoaded=false`,
+		`snapshotPricingBaseline()`,
+		`captureSyncSettingsDraft()`,
+		`if(!pricingDialog||!pricingDialog.open)applyPriceBook(book)`,
 		`var modelsURL=publicPathPrefix+'/v1/models'`,
 		`function normalizeCLIModels(payload)`,
 		`async function fetchCLIModels(renderEditor)`,
@@ -562,8 +566,8 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`mappings`,
 		`last_sync`,
 		`source:'models.dev'`,
-		`fullModePayloadRequest(savePricesURL,{prices:next,sync_settings:settings})`,
-		`fullModePayloadRequest(syncPricesURL,{source:'models.dev',models:models,sync_settings:settings},25000)`,
+		`fullModePayloadRequest(savePricesURL,{prices:next,deleted:deleted,merge:true,sync_settings:settings})`,
+		`fullModePayloadRequest(syncPricesURL,{source:'models.dev',models:models,include_observed:true,sync_settings:settings},25000)`,
 		`displayCurrency==='CNY'`,
 		`value*Number(exchangeRate.rate||0)`,
 		`label.textContent=money(value)`,
@@ -1334,5 +1338,44 @@ func TestDashboardSkipsValueAnimationWhenUnchanged(t *testing.T) {
 	}
 	if !strings.Contains(dashboardHTML, ".animate{animation:value-in") {
 		t.Fatal("dashboard no longer declares the value entry animation")
+	}
+}
+
+
+func TestDashboardInlineScriptsParseWithNode(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	for name, html := range map[string]string{
+		"dashboard":      dashboardHTML,
+		"full-dashboard": fullDashboardHTML,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rest := html
+			blocks := 0
+			for {
+				start := strings.Index(rest, "<script>")
+				if start < 0 {
+					break
+				}
+				rest = rest[start+len("<script>"):]
+				end := strings.Index(rest, "</script>")
+				if end < 0 {
+					t.Fatalf("%s has unclosed <script> block", name)
+				}
+				script := rest[:end]
+				rest = rest[end+len("</script>"):]
+				blocks++
+				cmd := exec.Command(node, "-e", "let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>{new Function(s);});")
+				cmd.Stdin = strings.NewReader(script)
+				if output, runErr := cmd.CombinedOutput(); runErr != nil {
+					t.Fatalf("%s inline script #%d syntax error: %v\n%s", name, blocks, runErr, output)
+				}
+			}
+			if blocks == 0 {
+				t.Fatalf("%s missing <script> block", name)
+			}
+		})
 	}
 }

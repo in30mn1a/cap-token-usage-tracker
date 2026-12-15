@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestDecodeLifecycleAcceptsConfigYAMLRepresentations(t *testing.T) {
@@ -57,5 +58,34 @@ func TestDecodeLifecycleEmptyUsesReliableDefaults(t *testing.T) {
 	}
 	if !config.SyncOnRecord {
 		t.Fatal("sync_on_record should default to true")
+	}
+}
+
+
+func TestDecodeLifecycleAutoPriceSyncDefaultsAndValidation(t *testing.T) {
+	_, defaults, err := decodeLifecycle(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !defaults.AutoPriceSync || defaults.AutoPriceSyncInterval != defaultAutoPriceSyncInterval {
+		t.Fatalf("unexpected auto price sync defaults: %+v", defaults)
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"config_yaml": "auto_price_sync: false\nauto_price_sync_interval: 1h\n",
+	})
+	_, parsed, err := decodeLifecycle(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.AutoPriceSync || parsed.AutoPriceSyncInterval != time.Hour {
+		t.Fatalf("unexpected parsed auto price sync config: %+v", parsed)
+	}
+
+	for _, bad := range []string{"auto_price_sync_interval: 0s\n", "auto_price_sync_interval: 1m\n", "auto_price_sync_interval: 200h\n", "auto_price_sync_interval: bad\n"} {
+		badRaw, _ := json.Marshal(map[string]any{"config_yaml": bad})
+		if _, _, err := decodeLifecycle(badRaw); err == nil {
+			t.Fatalf("accepted invalid config %q", bad)
+		}
 	}
 }

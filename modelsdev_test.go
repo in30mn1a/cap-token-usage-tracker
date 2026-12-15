@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
 func TestMatchModelsDevPricesUsesPrioritySuffixAndContextTiers(t *testing.T) {
@@ -352,5 +356,370 @@ func TestPriceSaveDeletesEntriesByOmission(t *testing.T) {
 	}
 	if len(response.Prices) != 0 {
 		t.Fatalf("omitted prices were retained: %+v", response.Prices)
+	}
+}
+
+func TestMatchModelsDevPricesMappingAfterSuffixAndDefaultProviders(t *testing.T) {
+	officialDeepSeek := modelsDevCost{Input: 0.15, Output: 0.6}
+	resellerDeepSeek := modelsDevCost{Input: 0.99, Output: 1.99}
+	openAIGPT := modelsDevCost{Input: 2, Output: 8}
+	catalog := map[string]modelsDevProvider{
+		"302ai":    {ID: "302ai", Models: map[string]modelsDevModel{"deepseek-flash": {Cost: &resellerDeepSeek}}},
+		"deepseek": {ID: "deepseek", Models: map[string]modelsDevModel{"deepseek-flash": {Cost: &officialDeepSeek}}},
+		"openai":   {ID: "openai", Models: map[string]modelsDevModel{"gpt-5.1": {Cost: &openAIGPT}}},
+	}
+	settings := defaultPriceSyncSettings()
+	settings.Mappings = []PriceSyncMapping{{Source: "gpt-5.1-sol", Target: "gpt-5.1"}}
+	result, err := matchModelsDevPrices(catalog, []string{"deepseek-flash:free", "gpt-5.1-sol-high"}, settings, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Matched != 2 || result.Unmatched != 0 {
+		t.Fatalf("match result = %+v", result)
+	}
+	if ds := result.Prices["deepseek-flash:free"]; ds.CatalogProvider != "deepseek" || ds.Input != 0.15 {
+		t.Fatalf("deepseek official provider did not win: %+v", ds)
+	}
+	if gpt := result.Prices["gpt-5.1-sol-high"]; gpt.CatalogProvider != "openai" || gpt.Input != 2 {
+		t.Fatalf("mapping after suffix stripping failed: %+v", gpt)
+	}
+}
+
+func TestApplyModelPriceSyncSkipNoOpPreservesRevision(t *testing.T) {
+	config := testConfig(t)
+	store, err := openStore(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	settings := defaultPriceSyncSettings()
+	initial, err := store.ApplyModelPriceSyncWithOptions(map[string]ModelPrice{
+		"m": {Input: 1, Output: 2, Source: priceSourceModelsDev, CatalogProvider: "openai", CatalogModel: "m"},
+	}, settings, PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial.Revision != 1 {
+		t.Fatalf("initial revision = %d, want 1", initial.Revision)
+	}
+
+	unchanged, err := store.ApplyModelPriceSyncWithOptions(map[string]ModelPrice{
+		"m": {Input: 1, Output: 2, Source: priceSourceModelsDev, CatalogProvider: "openai", CatalogModel: "m"},
+	}, settings, PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, initial.Revision, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged.Revision != initial.Revision {
+		t.Fatalf("no-op sync bumped revision from %d to %d", initial.Revision, unchanged.Revision)
+	}
+
+	updated, err := store.ApplyModelPriceSyncWithOptions(map[string]ModelPrice{
+		"m": {Input: 1.5, Output: 2, Source: priceSourceModelsDev, CatalogProvider: "openai", CatalogModel: "m"},
+	}, settings, PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, unchanged.Revision, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Revision != 2 || updated.Prices["m"].Input != 1.5 {
+		t.Fatalf("changed sync = %+v", updated)
+	}
+}
+
+
+func TestAutoPriceSyncSkipsEmptyDBAndPricesObservedOnStartup(t *testing.T) {
+	var fetches int
+	var fetchMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		fetchMu.Lock()
+		fetches++
+		fetchMu.Unlock()
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{
+			"openai":{"id":"openai","models":{"gpt-5.6-sol":{"cost":{"input":4,"output":20}}}},
+			"anthropic":{"id":"anthropic","models":{"claude-opus-5-5":{"cost":{"input":5,"output":25}}}},
+			"google":{"id":"google","models":{"gemini-3.8-flash":{"cost":{"input":0.75,"output":3.75}}}}
+		}`))
+	}))
+	defer server.Close()
+
+	// Empty DB must not trigger any outbound models.dev HTTP requests on startup.
+	emptyCfg := testConfig(t)
+	emptyCfg.AutoPriceSync = true
+	emptyStore, err := openStore(emptyCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyRuntime := &pluginRuntime{
+		store:            emptyStore,
+		config:           emptyCfg,
+		modelsDevFetcher: &modelsDevFetcher{client: server.Client(), url: server.URL},
+		autoSyncDebounce: 15 * time.Millisecond,
+	}
+	emptyRuntime.restartAutoPriceSync(emptyCfg)
+	time.Sleep(40 * time.Millisecond)
+	if err := emptyRuntime.shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	fetchMu.Lock()
+	emptyFetches := fetches
+	fetchMu.Unlock()
+	if emptyFetches != 0 {
+		t.Fatalf("empty DB triggered %d models.dev fetches, want 0", emptyFetches)
+	}
+
+	// Pre-populated DB automatically prices observed models on startup while preserving manual overrides.
+	cfg := testConfig(t)
+	cfg.AutoPriceSync = true
+	store, err := openStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveModelPrices(map[string]ModelPrice{
+		"gpt-5.6-sol": {Input: 99, Output: 199},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "openai", Model: "gpt-5.6-sol"},
+		RequestedAt: time.Now().UTC(),
+		Counters:    Counters{Requests: 1, InputTokens: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "anthropic", Model: "claude-opus-5-5", Alias: "gemini-3.8-flash"},
+		RequestedAt: time.Now().UTC(),
+		Counters:    Counters{Requests: 1, InputTokens: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime := &pluginRuntime{
+		store:            store,
+		config:           cfg,
+		modelsDevFetcher: &modelsDevFetcher{client: server.Client(), url: server.URL},
+		autoSyncDebounce: 15 * time.Millisecond,
+	}
+	defer runtime.shutdown()
+	runtime.restartAutoPriceSync(cfg)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		book, queryErr := store.QueryPriceBook()
+		if queryErr != nil {
+			t.Fatal(queryErr)
+		}
+		if _, ok1 := book.Prices["claude-opus-5-5"]; ok1 {
+			if _, ok2 := book.Prices["gemini-3.8-flash"]; ok2 {
+				if book.Prices["gpt-5.6-sol"].Input != 99 || book.Prices["gpt-5.6-sol"].Source != priceSourceManual {
+					t.Fatalf("manual override was overwritten: %+v", book.Prices["gpt-5.6-sol"])
+				}
+				if book.Prices["claude-opus-5-5"].Input != 5 || book.Prices["gemini-3.8-flash"].Input != 0.75 {
+					t.Fatalf("unexpected auto-synced prices: %+v", book.Prices)
+				}
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for startup auto-sync; prices = %+v", book.Prices)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestAutoPriceSyncNewUsageModelUsesCacheAndRetriesOnMappingChange(t *testing.T) {
+	var fetches int
+	var fetchMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		fetchMu.Lock()
+		fetches++
+		fetchMu.Unlock()
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{
+			"openai":{"id":"openai","models":{"gpt-5.6-sol":{"cost":{"input":4,"output":20}}}},
+			"google":{"id":"google","models":{"gemini-3.8-flash":{"cost":{"input":0.75,"output":3.75}}}}
+		}`))
+	}))
+	defer server.Close()
+
+	cfg := testConfig(t)
+	cfg.SyncOnRecord = true
+	cfg.AutoPriceSync = true
+	store, err := openStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &pluginRuntime{
+		store:            store,
+		config:           cfg,
+		routes:           registeredRoutes{pluginID: "test", pricesPath: "/v0/management/plugins/test/prices"},
+		modelsDevFetcher: &modelsDevFetcher{client: server.Client(), url: server.URL},
+		autoSyncDebounce: 20 * time.Millisecond,
+	}
+	defer runtime.shutdown()
+	runtime.restartAutoPriceSync(cfg)
+
+	record := func(model string) {
+		raw, _ := json.Marshal(map[string]any{
+			"provider": "openai",
+			"model":    model,
+			"detail":   map[string]any{"input_tokens": 1000, "output_tokens": 100},
+		})
+		if _, handleErr := runtime.handleUsage(raw); handleErr != nil {
+			t.Fatal(handleErr)
+		}
+	}
+
+	// First new model triggers one fetch and prices it.
+	record("gpt-5.6-sol")
+	waitForPrice := func(model string, wantInput float64) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			book, queryErr := store.QueryPriceBook()
+			if queryErr != nil {
+				t.Fatal(queryErr)
+			}
+			if price, ok := book.Prices[model]; ok && price.Input == wantInput {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for model %q price %.2f; prices=%+v", model, wantInput, book.Prices)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	waitForPrice("gpt-5.6-sol", 4)
+
+	// Second new model uses the warm in-memory catalog cache (no second HTTP fetch).
+	record("gemini-3.8-flash")
+	waitForPrice("gemini-3.8-flash", 0.75)
+
+	// Unknown model does not cause repeated network fetches.
+	for range 4 {
+		record("my-unlisted-model")
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	fetchMu.Lock()
+	totalFetches := fetches
+	fetchMu.Unlock()
+	if totalFetches != 1 {
+		t.Fatalf("expected 1 cached catalog fetch across new/unknown models, got %d", totalFetches)
+	}
+
+	// Saving a mapping clears unmatched cache and triggers automatic pricing for my-unlisted-model.
+	rawSave, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method:  http.MethodPut,
+		Path:    runtime.routes.pricesPath,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Body:    []byte(`{"merge":true,"prices":{},"sync_settings":{"mappings":[{"source":"my-unlisted-model","target":"gpt-5.6-sol"}]}}`),
+	})
+	resp, err := runtime.handleManagement(rawSave)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("save mapping response = %+v, err=%v", resp, err)
+	}
+	waitForPrice("my-unlisted-model", 4)
+}
+
+
+func TestSaveDeleteWithUnchangedSyncSettingsDoesNotImmediatelyResurrect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"openai":{"id":"openai","models":{"gpt-5.6-sol":{"cost":{"input":4,"output":20}}}}}`))
+	}))
+	defer server.Close()
+
+	cfg := testConfig(t)
+	cfg.SyncOnRecord = true
+	cfg.AutoPriceSync = true
+	store, err := openStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record(normalizedUsage{
+		Dimensions:  Dimensions{Provider: "openai", Model: "gpt-5.6-sol"},
+		RequestedAt: time.Now().UTC(),
+		Counters:    Counters{Requests: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &pluginRuntime{
+		store:            store,
+		config:           cfg,
+		routes:           registeredRoutes{pluginID: "test", pricesPath: "/v0/management/plugins/test/prices"},
+		modelsDevFetcher: &modelsDevFetcher{client: server.Client(), url: server.URL},
+		autoSyncDebounce: 15 * time.Millisecond,
+	}
+	defer runtime.shutdown()
+	runtime.restartAutoPriceSync(cfg)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var syncedBook ModelPricesResponse
+	for {
+		book, queryErr := store.QueryPriceBook()
+		if queryErr != nil {
+			t.Fatal(queryErr)
+		}
+		if _, ok := book.Prices["gpt-5.6-sol"]; ok {
+			syncedBook = book
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for startup auto-sync")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	savePayload, _ := json.Marshal(map[string]any{
+		"merge":         true,
+		"prices":        map[string]any{},
+		"deleted":       []string{"gpt-5.6-sol"},
+		"sync_settings": syncedBook.SyncSettings,
+	})
+	rawSave, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method:  http.MethodPut,
+		Path:    runtime.routes.pricesPath,
+		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Body:    savePayload,
+	})
+	resp, err := runtime.handleManagement(rawSave)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete save response = %+v, err=%v", resp, err)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	after, err := store.QueryPriceBook()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, resurrected := after.Prices["gpt-5.6-sol"]; resurrected {
+		t.Fatalf("deleted models.dev entry was immediately resurrected on unchanged sync_settings save")
+	}
+}
+
+func TestModelsDevCatalogCacheDoesNotBackoffOnContextCanceled(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		calls++
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"openai":{"id":"openai","models":{"m":{"cost":{"input":1,"output":2}}}}}`))
+	}))
+	defer server.Close()
+
+	cache := &modelsDevCatalogCache{}
+	fetcher := &modelsDevFetcher{client: server.Client(), url: server.URL}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	now := time.Now().UTC()
+	if _, _, err := cache.get(canceledCtx, fetcher, false, now); err == nil {
+		t.Fatal("expected canceled error")
+	}
+	catalog, _, err := cache.get(context.Background(), fetcher, false, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("subsequent fetch after context.Canceled was poisoned by backoff: %v", err)
+	}
+	if catalog["openai"].Models["m"].Cost.Input != 1 || calls == 0 {
+		t.Fatalf("unexpected catalog after retry: %+v, calls=%d", catalog, calls)
 	}
 }

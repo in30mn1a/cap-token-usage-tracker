@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -827,21 +828,43 @@ func (r *pluginRuntime) savePricesResponse(request pluginapi.ManagementRequest) 
 		return jsonResponse(http.StatusRequestEntityTooLarge, map[string]any{"error": "model prices JSON is too large"}), nil
 	}
 	var input struct {
-		Prices       map[string]ModelPrice `json:"prices"`
-		SyncSettings *PriceSyncSettings    `json:"sync_settings,omitempty"`
+		Prices           map[string]ModelPrice `json:"prices"`
+		Deleted          []string              `json:"deleted,omitempty"`
+		Merge            bool                  `json:"merge,omitempty"`
+		ExpectedRevision *uint64               `json:"expected_revision,omitempty"`
+		SyncSettings     *PriceSyncSettings    `json:"sync_settings,omitempty"`
 	}
-	if err := decodeStrictJSON(request.Body, &input); err != nil || input.Prices == nil {
+	if err := decodeStrictJSON(request.Body, &input); err != nil || (!input.Merge && input.Prices == nil) {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+	}
+	if input.Prices == nil {
+		input.Prices = map[string]ModelPrice{}
 	}
 	r.mu.RLock()
 	store := r.store
+	epoch := r.storeEpoch
 	r.mu.RUnlock()
 	if store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	priceBook, err := store.SavePriceBook(input.Prices, input.SyncSettings)
+	var previousSettings PriceSyncSettings
+	if input.SyncSettings != nil {
+		if currentBook, queryErr := store.QueryPriceBook(); queryErr == nil {
+			previousSettings = currentBook.SyncSettings
+		}
+	}
+	priceBook, err := store.SavePriceBookWithOptions(input.Prices, input.SyncSettings, PriceSaveOptions{
+		Merge:            input.Merge,
+		Deleted:          input.Deleted,
+		ExpectedRevision: input.ExpectedRevision,
+	})
 	if err != nil {
 		return jsonResponse(errorHTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
+	r.updatePriceLookupCache(epoch, priceBook)
+	if input.SyncSettings != nil && !samePriceSyncSettings(previousSettings, priceBook.SyncSettings) {
+		r.clearModelsDevUnmatched()
+		r.triggerAutoPriceSync(true, false)
 	}
 	return jsonResponse(http.StatusOK, priceBook), nil
 }
@@ -855,9 +878,10 @@ func (r *pluginRuntime) syncPricesResponse(request pluginapi.ManagementRequest) 
 		return jsonResponse(http.StatusRequestEntityTooLarge, map[string]any{"error": "model price synchronization JSON is too large"}), nil
 	}
 	var input struct {
-		Source       string             `json:"source"`
-		Models       []string           `json:"models"`
-		SyncSettings *PriceSyncSettings `json:"sync_settings,omitempty"`
+		Source          string             `json:"source"`
+		Models          []string           `json:"models"`
+		IncludeObserved bool               `json:"include_observed,omitempty"`
+		SyncSettings    *PriceSyncSettings `json:"sync_settings,omitempty"`
 	}
 	if err := decodeStrictJSON(request.Body, &input); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model price synchronization JSON"}), nil
@@ -865,7 +889,10 @@ func (r *pluginRuntime) syncPricesResponse(request pluginapi.ManagementRequest) 
 	if input.Source != "" && input.Source != priceSourceModelsDev {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": `source must be "models.dev"`}), nil
 	}
-	priceBook, err := r.syncModelsDev(input.SyncSettings, input.Models)
+	priceBook, err := r.syncModelsDevWithOptions(context.Background(), input.SyncSettings, input.Models, priceSyncOptions{
+		IncludeObserved: input.IncludeObserved,
+		ForceRefresh:    true,
+	})
 	if err != nil {
 		return jsonResponse(errorHTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
@@ -942,20 +969,29 @@ func (r *pluginRuntime) restoreResponse(request pluginapi.ManagementRequest) (pl
 	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
+	r.stopAutoPriceSync()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	store := r.store
+	cfg := r.config
 	if store == nil {
+		r.mu.Unlock()
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
 	if err := store.RestoreBackup(request.Body); err != nil {
+		r.mu.Unlock()
+		r.restartAutoPriceSync(cfg)
 		return jsonResponse(errorHTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
 	generation, generations := store.APIKeyCryptoState()
 	if r.store == store {
+		r.storeEpoch++
 		r.apiKeyGeneration = generation
 		r.apiKeyGenerations = generations
 	}
+	r.mu.Unlock()
+	r.resetPriceLookupCache()
+	r.clearModelsDevUnmatched()
+	r.restartAutoPriceSync(cfg)
 	return jsonResponse(http.StatusOK, map[string]any{
 		"restored":    true,
 		"restored_at": nowUTC(),
@@ -1010,6 +1046,9 @@ func (r *pluginRuntime) performReset() (pluginapi.ManagementResponse, error) {
 		r.apiKeyGeneration = generation
 		r.apiKeyGenerations = generations
 	}
+	r.resetPriceLookupCache()
+	r.clearModelsDevUnmatched()
+	r.triggerAutoPriceSync(true, false)
 	return jsonResponse(http.StatusOK, map[string]any{
 		"reset":    true,
 		"reset_at": nowUTC(),
