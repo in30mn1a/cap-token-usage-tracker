@@ -895,3 +895,113 @@ func TestSyncPricesHTTPAllowsEmptyModelsAndIncludeObserved(t *testing.T) {
 		t.Fatalf("explicitly deleted model still present: %+v", book.Prices)
 	}
 }
+
+func TestGroupsStatsEstimatedCostAndSort(t *testing.T) {
+	config := testConfig(t)
+	config.SyncOnRecord = true
+	store, err := openStore(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &pluginRuntime{store: store, config: config}
+	defer runtime.shutdown()
+	registration, err := json.Marshal(pluginapi.ManagementRegistrationRequest{ResourceBasePath: "/v0/resource/plugins/test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.registerManagement(registration); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveModelPrices(map[string]ModelPrice{
+		"alpha": {Input: 2, Output: 4},
+		"free":  {Input: 0, Output: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := nowUTC().Truncate(5 * time.Minute)
+	for _, usage := range []normalizedUsage{
+		{Dimensions: Dimensions{Provider: "openai", Model: "alpha", Source: "web"}, RequestedAt: now.Add(-4 * time.Minute), Counters: Counters{Requests: 1, InputTokens: 1_000_000, TotalTokens: 1_000_000}},
+		{Dimensions: Dimensions{Provider: "openai", Model: "alpha", Source: "cli"}, RequestedAt: now.Add(-3 * time.Minute), Counters: Counters{Requests: 1, InputTokens: 500_000, TotalTokens: 500_000}},
+		{Dimensions: Dimensions{Provider: "openai", Model: "free", Source: "cli"}, RequestedAt: now.Add(-2 * time.Minute), Counters: Counters{Requests: 1, InputTokens: 100_000, TotalTokens: 100_000}},
+		{Dimensions: Dimensions{Provider: "openai", Model: "unpriced", Source: "cli"}, RequestedAt: now.Add(-1 * time.Minute), Counters: Counters{Requests: 1, InputTokens: 2_000_000, TotalTokens: 2_000_000}},
+	} {
+		if err := store.Record(usage); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var scans int
+	store.costMu.Lock()
+	store.costScanHook = func() { scans++ }
+	store.costMu.Unlock()
+
+	callGroups := func(query url.Values) GroupStatsPage {
+		t.Helper()
+		raw, err := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodGet, Path: runtime.routes.resourceStatsGroupsPath, Query: query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := runtime.handleManagement(raw)
+		if err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("groups response = %+v, err=%v", response, err)
+		}
+		var page GroupStatsPage
+		if err := json.Unmarshal(response.Body, &page); err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	orderKeys := func(items []GroupStats) []string {
+		keys := make([]string, len(items))
+		for i, item := range items {
+			keys[i] = item.Model + "/" + item.Source
+		}
+		return keys
+	}
+
+	descPage := callGroups(url.Values{"range": {"24h"}, "sort": {"estimated_cost"}, "direction": {"desc"}})
+	wantDesc := []string{"alpha/web", "alpha/cli", "free/cli", "unpriced/cli"}
+	if got := orderKeys(descPage.Items); strings.Join(got, ",") != strings.Join(wantDesc, ",") {
+		t.Fatalf("desc order = %v, want %v", got, wantDesc)
+	}
+	if descPage.Items[0].EstimatedCost == nil || descPage.Items[0].EstimatedCost.TotalUSD != 2 || descPage.Items[0].EstimatedCost.PricedRequests != 1 {
+		t.Fatalf("alpha/web cost = %+v", descPage.Items[0].EstimatedCost)
+	}
+	if descPage.Items[2].EstimatedCost == nil || descPage.Items[2].EstimatedCost.TotalUSD != 0 || descPage.Items[2].EstimatedCost.PricedRequests != 1 {
+		t.Fatalf("free/cli cost = %+v", descPage.Items[2].EstimatedCost)
+	}
+	if descPage.Items[3].EstimatedCost == nil || descPage.Items[3].EstimatedCost.PricedRequests != 0 || descPage.Items[3].EstimatedCost.UnpricedRequests != 1 {
+		t.Fatalf("unpriced/cli cost = %+v", descPage.Items[3].EstimatedCost)
+	}
+
+	ascPage := callGroups(url.Values{"range": {"24h"}, "sort": {"estimated_cost"}, "direction": {"asc"}})
+	wantAsc := []string{"free/cli", "alpha/cli", "alpha/web", "unpriced/cli"}
+	if got := orderKeys(ascPage.Items); strings.Join(got, ",") != strings.Join(wantAsc, ",") {
+		t.Fatalf("asc order = %v, want %v", got, wantAsc)
+	}
+
+	// Filtering by model should reuse the cached model-less cost entry.
+	filtered := callGroups(url.Values{"range": {"24h"}, "model": {"alpha"}, "sort": {"estimated_cost"}, "direction": {"desc"}})
+	if len(filtered.Items) != 2 || scans != 1 {
+		t.Fatalf("filtered len=%d scans=%d, want len=2 scans=1", len(filtered.Items), scans)
+	}
+
+	// Rows with nil EstimatedCost also stay last in both directions.
+	synthetic := []GroupStats{
+		{Dimensions: Dimensions{Model: "missing"}, EstimatedCost: nil},
+		{Dimensions: Dimensions{Model: "paid"}, EstimatedCost: &CostAmounts{PricedRequests: 1, TotalUSD: 1.5}},
+		{Dimensions: Dimensions{Model: "zero"}, EstimatedCost: &CostAmounts{PricedRequests: 1, TotalUSD: 0}},
+	}
+	if err := sortGroupStats(synthetic, "estimated_cost", "asc"); err != nil {
+		t.Fatal(err)
+	}
+	if synthetic[0].Model != "zero" || synthetic[1].Model != "paid" || synthetic[2].Model != "missing" {
+		t.Fatalf("synthetic asc = %+v", synthetic)
+	}
+	if err := sortGroupStats(synthetic, "estimated_cost", "desc"); err != nil {
+		t.Fatal(err)
+	}
+	if synthetic[0].Model != "paid" || synthetic[1].Model != "zero" || synthetic[2].Model != "missing" {
+		t.Fatalf("synthetic desc = %+v", synthetic)
+	}
+}

@@ -52,7 +52,7 @@ var dimensionColumnKeys = []string{
 	"model", "provider", "alias", "source", "executor_type", "auth_type", "service_tier",
 	"reasoning_effort", "requests", "failed_requests", "input_tokens", "output_tokens",
 	"reasoning_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens",
-	"average_latency_ns", "average_ttft_ns",
+	"estimated_cost", "average_latency_ns", "average_ttft_ns",
 }
 
 func defaultDashboardPreferences() DashboardPreferences {

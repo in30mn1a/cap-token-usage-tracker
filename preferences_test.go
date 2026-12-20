@@ -10,14 +10,17 @@ func TestDashboardPreferencesAllowCacheHitRateColumn(t *testing.T) {
 		RequestPageSize:        10,
 		DimensionPageSize:      10,
 		HiddenRequestColumns:   []string{"cache_hit_rate"},
-		HiddenDimensionColumns: []string{},
+		HiddenDimensionColumns: []string{"estimated_cost"},
 		TimeRangeMode:          "custom",
 	})
 	if err != nil {
-		t.Fatalf("cache hit rate column rejected by preferences: %v", err)
+		t.Fatalf("cache hit rate or estimated cost column rejected by preferences: %v", err)
 	}
 	if len(preferences.HiddenRequestColumns) != 1 || preferences.HiddenRequestColumns[0] != "cache_hit_rate" {
 		t.Fatalf("cache hit rate column was not retained: %+v", preferences)
+	}
+	if len(preferences.HiddenDimensionColumns) != 1 || preferences.HiddenDimensionColumns[0] != "estimated_cost" {
+		t.Fatalf("dimension estimated cost column was not retained: %+v", preferences)
 	}
 }
 

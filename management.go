@@ -439,6 +439,8 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 	if err != nil {
 		return jsonResponse(errorHTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
+	// Keep the model-less scope so stats/groups reuses the same cost cache entry as /costs.
+	costFilter := filter
 	filter.Model = normalizeDimension(request.Query.Get("model"))
 	excludedModels := make(map[string]struct{}, len(request.Query["exclude_model"]))
 	for _, model := range request.Query["exclude_model"] {
@@ -463,6 +465,9 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 		}
 		stats.Items = items
 		stats.Total = len(items)
+	}
+	if err := r.store.attachGroupCosts(queryRange, costFilter, stats.Items); err != nil {
+		return jsonResponse(errorHTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
 	if err := sortGroupStats(stats.Items, request.Query.Get("sort"), request.Query.Get("direction")); err != nil {
 		return jsonResponse(errorHTTPStatus(err), map[string]any{"error": err.Error()}), nil
@@ -497,7 +502,7 @@ func sortGroupStats(items []GroupStats, sortKey, direction string) error {
 	if direction != "asc" && direction != "desc" {
 		return withStatus(http.StatusBadRequest, "direction must be asc or desc")
 	}
-	numeric := map[string]bool{"requests": true, "failed_requests": true, "input_tokens": true, "output_tokens": true, "reasoning_tokens": true, "cache_read_tokens": true, "cache_creation_tokens": true, "total_tokens": true, "average_latency_ns": true, "average_ttft_ns": true}
+	numeric := map[string]bool{"requests": true, "failed_requests": true, "input_tokens": true, "output_tokens": true, "reasoning_tokens": true, "cache_read_tokens": true, "cache_creation_tokens": true, "total_tokens": true, "estimated_cost": true, "average_latency_ns": true, "average_ttft_ns": true}
 	text := map[string]bool{"model": true, "provider": true, "api_key": true, "alias": true, "source": true, "executor_type": true, "auth_type": true, "service_tier": true, "reasoning_effort": true}
 	if !numeric[sortKey] && !text[sortKey] {
 		return withStatus(http.StatusBadRequest, "unsupported group sort %q", sortKey)
@@ -552,7 +557,27 @@ func sortGroupStats(items []GroupStats, sortKey, direction string) error {
 			return 0
 		}
 	}
+	costValue := func(item GroupStats) (float64, bool) {
+		if item.EstimatedCost == nil || item.EstimatedCost.PricedRequests == 0 {
+			return 0, false
+		}
+		return item.EstimatedCost.TotalUSD, true
+	}
 	sort.SliceStable(items, func(i, j int) bool {
+		if sortKey == "estimated_cost" {
+			leftCost, leftPriced := costValue(items[i])
+			rightCost, rightPriced := costValue(items[j])
+			if leftPriced != rightPriced {
+				return leftPriced
+			}
+			if leftPriced && leftCost != rightCost {
+				if direction == "desc" {
+					return leftCost > rightCost
+				}
+				return leftCost < rightCost
+			}
+			return compareDimensions(items[i].Dimensions, items[j].Dimensions) < 0
+		}
 		var less bool
 		if numeric[sortKey] {
 			less = number(items[i]) < number(items[j])

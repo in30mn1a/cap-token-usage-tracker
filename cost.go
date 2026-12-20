@@ -131,10 +131,15 @@ func canonicalCostCacheBounds(snapshot costQuerySnapshot) (int64, int64) {
 	return startUnix, endUnix
 }
 
-type costFlight struct {
-	done     chan struct{}
+type costCacheEntry struct {
 	response CostResponse
-	err      error
+	groups   map[Dimensions]CostAmounts
+}
+
+type costFlight struct {
+	done  chan struct{}
+	entry costCacheEntry
+	err   error
 }
 
 type resolvedModelPrice struct {
@@ -216,16 +221,49 @@ func (s *Store) queryCostsBySource(queryRange usageRange, source string) (CostRe
 }
 
 func (s *Store) queryCostsByFilter(queryRange usageRange, filter usageFilter) (CostResponse, error) {
+	entry, generatedAt, err := s.queryCostEntryByFilter(queryRange, filter)
+	if err != nil {
+		return CostResponse{}, err
+	}
+	cloned := cloneCostResponse(entry.response)
+	if !generatedAt.IsZero() {
+		cloned.GeneratedAt = generatedAt
+	}
+	return cloned, nil
+}
+
+// attachGroupCosts copies cached per-dimension cost totals onto items without
+// exposing the internal map stored inside costCache.
+func (s *Store) attachGroupCosts(queryRange usageRange, filter usageFilter, items []GroupStats) error {
+	if len(items) == 0 {
+		return nil
+	}
+	entry, _, err := s.queryCostEntryByFilter(queryRange, filter)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		key := items[i].Dimensions
+		key.APIKey = ""
+		if amounts, ok := entry.groups[key]; ok {
+			copied := amounts
+			items[i].EstimatedCost = &copied
+		}
+	}
+	return nil
+}
+
+func (s *Store) queryCostEntryByFilter(queryRange usageRange, filter usageFilter) (costCacheEntry, time.Time, error) {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
 	if s.closed {
-		return CostResponse{}, errors.New("store is closed")
+		return costCacheEntry{}, time.Time{}, errors.New("store is closed")
 	}
 	resp := make(chan costSnapshotResult, 1)
 	s.commands <- costSnapshotCommand{queryRange: queryRange, filter: filter, resp: resp}
 	result := <-resp
 	if result.err != nil {
-		return CostResponse{}, result.err
+		return costCacheEntry{}, time.Time{}, result.err
 	}
 	snapshot := result.snapshot
 	startUnix, endUnix := canonicalCostCacheBounds(snapshot)
@@ -245,14 +283,12 @@ func (s *Store) queryCostsByFilter(queryRange usageRange, filter usageFilter) (C
 	s.costMu.Lock()
 	if cached, ok := s.costCache[key]; ok {
 		s.costMu.Unlock()
-		cloned := cloneCostResponse(cached)
-		cloned.GeneratedAt = snapshot.GeneratedAt
-		return cloned, nil
+		return cached, snapshot.GeneratedAt, nil
 	}
 	if flight, ok := s.costFlights[key]; ok {
 		s.costMu.Unlock()
 		<-flight.done
-		return cloneCostResponse(flight.response), flight.err
+		return flight.entry, time.Time{}, flight.err
 	}
 	flight := &costFlight{done: make(chan struct{})}
 	s.costFlights[key] = flight
@@ -262,16 +298,16 @@ func (s *Store) queryCostsByFilter(queryRange usageRange, filter usageFilter) (C
 	if hook != nil {
 		hook()
 	}
-	response, err := s.scanCosts(snapshot)
+	entry, err := s.scanCosts(snapshot)
 
 	s.costMu.Lock()
-	flight.response = cloneCostResponse(response)
+	flight.entry = entry
 	flight.err = err
 	if err == nil {
 		if _, exists := s.costCache[key]; !exists {
 			s.costOrder = append(s.costOrder, key)
 		}
-		s.costCache[key] = cloneCostResponse(response)
+		s.costCache[key] = entry
 		for len(s.costOrder) > maxCostCacheEntries {
 			oldest := s.costOrder[0]
 			s.costOrder = s.costOrder[1:]
@@ -281,7 +317,7 @@ func (s *Store) queryCostsByFilter(queryRange usageRange, filter usageFilter) (C
 	delete(s.costFlights, key)
 	close(flight.done)
 	s.costMu.Unlock()
-	return response, err
+	return entry, time.Time{}, err
 }
 
 func cloneCostResponse(input CostResponse) CostResponse {
@@ -560,7 +596,7 @@ func scanCostRows(requests *bolt.Bucket, low, high int64, highWater uint64, reso
 	return err
 }
 
-func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
+func (s *Store) scanCosts(snapshot costQuerySnapshot) (costCacheEntry, error) {
 	queryRange := usageRange{Name: snapshot.Range, Start: snapshot.Start, End: snapshot.End}
 	bucketSeconds := compactBucketSeconds(queryRange, snapshot.Since, snapshot.GeneratedAt)
 	response := CostResponse{
@@ -586,7 +622,7 @@ func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
 	s.commands <- costChangesCommand{since: memo.highWater, resp: resp}
 	result := <-resp
 	if result.err != nil {
-		return CostResponse{}, result.err
+		return costCacheEntry{}, result.err
 	}
 	changes := result.changes
 	if changes.PriceRevision != snapshot.PriceRevision || changes.Generation != snapshot.Generation {
@@ -616,6 +652,7 @@ func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
 	var matched []uint8
 	models := make(map[int]CostAmounts)
 	series := make(map[seriesKey]CostAmounts)
+	groups := make(map[Dimensions]CostAmounts)
 	collect := func(minute int64, cell costCell) {
 		for len(matched) < len(memo.dims) {
 			dimensions := memo.dims[len(matched)]
@@ -649,6 +686,10 @@ func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
 		seriesAmounts := series[sKey]
 		sumCostAmounts(&seriesAmounts, cell.CostAmounts)
 		series[sKey] = seriesAmounts
+		dimensions := memo.dims[cell.dim]
+		groupAmounts := groups[dimensions]
+		sumCostAmounts(&groupAmounts, cell.CostAmounts)
+		groups[dimensions] = groupAmounts
 	}
 
 	window := windowForRange(queryRange)
@@ -721,7 +762,7 @@ func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
 	if err != nil {
 		// A partly filled memo would under-count on the next query.
 		s.costMemo = nil
-		return CostResponse{}, fmt.Errorf("query estimated costs: %w", err)
+		return costCacheEntry{}, fmt.Errorf("query estimated costs: %w", err)
 	}
 
 	response.Models = make([]ModelCostStats, 0, len(models))
@@ -771,7 +812,7 @@ func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
 		}
 		return response.MissingPrices[i].Provider < response.MissingPrices[j].Provider
 	})
-	return response, nil
+	return costCacheEntry{response: response, groups: groups}, nil
 }
 
 func sumCostAmounts(amounts *CostAmounts, other CostAmounts) {

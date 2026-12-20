@@ -226,7 +226,7 @@ type Store struct {
 	closeOnce        sync.Once
 	stateMu          sync.RWMutex
 	costMu           sync.Mutex
-	costCache        map[costCacheKey]CostResponse
+	costCache        map[costCacheKey]costCacheEntry
 	costOrder        []costCacheKey
 	costFlights      map[costCacheKey]*costFlight
 	costScanHook     func()
@@ -311,7 +311,7 @@ func openStoreWithCrypto(config Config, crypto cryptoContext) (*Store, error) {
 		lease:            lease,
 		commands:         make(chan any, 256),
 		done:             make(chan struct{}),
-		costCache:        make(map[costCacheKey]CostResponse),
+		costCache:        make(map[costCacheKey]costCacheEntry),
 		costFlights:      make(map[costCacheKey]*costFlight),
 		activeGeneration: actor.activeGeneration,
 		generations:      cloneAPIKeyGenerations(actor.generations),
@@ -657,7 +657,7 @@ func (s *Store) RestoreBackup(backup []byte) error {
 		s.generations = cloneAPIKeyGenerations(result.generations)
 		s.cryptoMu.Unlock()
 		s.costMu.Lock()
-		s.costCache = make(map[costCacheKey]CostResponse)
+		s.costCache = make(map[costCacheKey]costCacheEntry)
 		s.costOrder = nil
 		s.costFlights = make(map[costCacheKey]*costFlight)
 		s.costMu.Unlock()

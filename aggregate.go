@@ -197,8 +197,9 @@ type aggregateKey struct {
 type GroupStats struct {
 	Dimensions
 	Counters
-	AverageLatencyNS uint64 `json:"average_latency_ns"`
-	AverageTTFTNS    uint64 `json:"average_ttft_ns"`
+	AverageLatencyNS uint64       `json:"average_latency_ns"`
+	AverageTTFTNS    uint64       `json:"average_ttft_ns"`
+	EstimatedCost    *CostAmounts `json:"estimated_cost,omitempty"`
 }
 
 // ModelStats is the compact per-model aggregate used by the first dashboard

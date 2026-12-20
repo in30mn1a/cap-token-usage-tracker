@@ -572,7 +572,7 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`value*Number(exchangeRate.rate||0)`,
 		`label.textContent=money(value)`,
 		`formatTokenTotal(summary.total_tokens)`,
-		`renderVisuals();await loadRequests();return responses`,
+		`renderVisuals();await Promise.all([loadRequests(),loadGroups(statsLoadSequence,query)]);return responses`,
 		`function finishPricingDialogClose(token)`,
 		`function closePricingDialog(restoreFocus)`,
 		`function openPricing()`,
@@ -1475,5 +1475,21 @@ if (canReuseCurrentCosts(q2 + '&source=openai', init1)) throw new Error('must no
 	cmd := exec.Command(node, "-e", script)
 	if output, runErr := cmd.CombinedOutput(); runErr != nil {
 		t.Fatalf("canReuseCurrentCosts behavior failed: %v\n%s", runErr, output)
+	}
+}
+
+func TestDashboardDimensionEstimatedCostColumnContract(t *testing.T) {
+	for _, required := range []string{
+		`{key:'estimated_cost',label:'table.estimatedCost',numeric:true}`,
+		`function dimensionCostTitle(cost)`,
+		`case 'estimated_cost':var gc=group.estimated_cost||null;`,
+		`if(key==='estimated_cost')return group.estimated_cost&&Number(group.estimated_cost.priced_requests||0)>0?Number(group.estimated_cost.total_usd||0):-1;`,
+		`'estimated_cost','average_latency_ns','average_ttft_ns'`,
+		`await Promise.all([loadRequests(),loadGroups(statsLoadSequence,query)]);`,
+		`render(currentData,costs);loadGroups(sequence,query).catch(`,
+	} {
+		if !strings.Contains(dashboardHTML, required) || !strings.Contains(fullDashboardHTML, required) {
+			t.Fatalf("dashboard missing dimension estimated_cost contract %q", required)
+		}
 	}
 }
