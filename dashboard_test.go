@@ -1222,6 +1222,81 @@ func TestDashboardSummaryCardsShareUniformVerticalRhythm(t *testing.T) {
 	}
 }
 
+func TestDashboardTopModelBadgeUsesCPAMCBrandIcons(t *testing.T) {
+	html := dashboardHTML
+	for _, required := range []string{
+		`var modelBrandIcons={`,
+		`function modelBrandId(value)`,
+		`function modelBrandIconURI(name,isDark)`,
+		`renderTopModelBadge(top);`,
+		`document.documentElement.getAttribute('data-theme')==='dark'`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("dashboard missing CPAMC model brand icon contract %q", required)
+		}
+	}
+	if strings.Contains(html, `text('modelBadge',top?top.model.slice(0,2).toUpperCase()`) {
+		t.Fatal("dashboard still renders two-letter text badge for the top model")
+	}
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not available")
+	}
+	start := strings.Index(html, "var modelBrandIcons=")
+	end := strings.Index(html, "function renderTopModelBadge(top)")
+	if start < 0 || end < start {
+		t.Fatal("dashboard model brand icon helpers are missing")
+	}
+	script := html[start:end] + `
+function equal(actual,expected,label){if(actual!==expected)throw new Error(label+': expected '+expected+', got '+actual);}
+var cases=[
+  ['wb/kimi-k3.2-flash','kimi'],['kimi-k3.2-flash','kimi'],['qw/kimi-k3.2-flash','kimi'],
+  ['sh/gpt-6.3-astra','gpt'],['gpt-4o','gpt'],['o3-mini','gpt'],['codex-mini-latest','gpt'],
+  ['claude-fable-5-2','claude'],['claude-opus-5-6','claude'],
+  ['gemini-4-argon','gemini'],['pg/gemini-3.8-flash','gemini'],
+  ['qwen4-35b-a3b','qwen'],['glm-5.3-flash','glm'],['chatglm-4','glm'],
+  ['deepseek-v4.1-flash-1214','deepseek'],['wy/deepseek-v4.1-flash-1214','deepseek'],
+  ['grok-4-fast','grok'],['MiniMax-M2','minimax'],['abab6.5s','minimax'],
+  ['mimo-v2-pro','xiaomi'],['step-3','stepfun'],['devin/coder','devin'],['muse-1','meta'],
+  ['wb/hy4.1-flash',''],['unknown-model','']
+];
+cases.forEach(function(c){equal(modelBrandId(c[0]),c[1],c[0]);});
+function svgFromURI(uri){
+  if(uri.indexOf('data:image/svg+xml;charset=utf-8,')!==0)throw new Error('unexpected icon uri: '+uri.slice(0,60));
+  var svg=decodeURIComponent(uri.slice('data:image/svg+xml;charset=utf-8,'.length));
+  if(svg.indexOf('<svg')!==0||svg.lastIndexOf('</svg>')!==svg.length-6)throw new Error('malformed svg icon');
+  if(svg.indexOf("viewBox='0 0 24 24'")<0)throw new Error('icon missing 24x24 viewBox');
+  var external=svg.match(/(?:href|src)=['"]https?:/gi);
+  if(external)throw new Error('icon references external resources');
+  return svg;
+}
+Object.keys(modelBrandIcons).forEach(function(key){
+  var entry=modelBrandIcons[key],light=typeof entry==='string'?entry:entry.light,dark=typeof entry==='string'?entry:entry.dark;
+  svgFromURI(modelBrandIconURI(key,false));
+  svgFromURI(modelBrandIconURI(key,true));
+  if(key==='kimi'){
+    if(light.indexOf("fill='#000'")<0||dark.indexOf("fill='#fff'")<0)throw new Error('kimi light/dark backgrounds mismatch');
+  }
+  if(key==='gpt'){
+    if(light.indexOf('#000000')<0||dark.indexOf('#ffffff')<0)throw new Error('gpt light/dark fills mismatch');
+  }
+});
+svgFromURI(modelBrandIconURI('wb/hy4.1-flash',false));
+svgFromURI(modelBrandIconURI('',true));
+`
+	command := exec.Command(node, "--check", "-")
+	command.Stdin = strings.NewReader(script)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("dashboard model brand icon script syntax: %v\n%s", err, output)
+	}
+	command = exec.Command(node, "-")
+	command.Stdin = strings.NewReader(script)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("dashboard model brand icon execution: %v\n%s", err, output)
+	}
+}
+
 func TestDashboardLocalesCatalog(t *testing.T) {
 	// All four locale codes must be embedded in the HTML.
 	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
