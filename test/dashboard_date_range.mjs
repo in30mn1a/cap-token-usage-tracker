@@ -364,6 +364,21 @@ try {
     process.exit(0);
   }
   if (scenario === 'quick-preset') {
+    await page.locator('[data-range-preset="last_24_hours"]').click();
+
+    // "Last 24 hours" is a rolling 24-hour window ending at the current instant,
+    // not calendar days anchored at midnight.
+    for (const boundary of ['start', 'end']) {
+      const shown = await page.locator(`#${boundary}TimeButton`).textContent();
+      if (shown !== '12:00:00') {
+        throw new Error(`last 24 hours ${boundary} time must show 12:00:00, got ${shown}`);
+      }
+    }
+    const rangeStatus = await page.locator('#dateSelectionStatus').textContent();
+    if (!rangeStatus.includes('2026') || !rangeStatus.includes('22')) {
+      throw new Error(`last 24 hours should span into the previous day, got ${rangeStatus}`);
+    }
+
     await page.locator('[data-range-preset="last_30_days"]').click();
 
     // "Last 30 days" counts today as one of the thirty and runs to the current

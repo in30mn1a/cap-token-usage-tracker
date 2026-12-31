@@ -18,7 +18,7 @@ CAP Token Usage Tracker 是 CLIProxyAPI 的持久化 Token 用量统计插件。
 - 按 UTC 分钟持久化聚合，同时保存逐请求用量元数据
 - 按模型、提供商、执行器、别名、来源、认证类型、服务层级、推理强度和失败状态分组
 - 统计请求数、失败数、输入/输出/推理/缓存 Token、延迟、TTFT、生成时间、TPS 和缓存命中率
-- 支持今天、最近 5 小时、最近 7 天、最近 30 天、本月及自定义日期时间范围
+- 支持今天、最近 24 小时、最近 7 天、最近 30 天、本月及自定义日期时间范围
 - 趋势图支持分钟、小时、日、周、月聚合，以及滚轮缩放和平移
 - 提供 Token 趋势、模型占比、费用趋势、模型效率和逐请求明细
 - 支持来源、认证账号、模型和请求结果筛选
@@ -332,7 +332,7 @@ The plugin does not store prompts, request bodies, or model response bodies. Whe
 - Persistent aggregation by UTC minute with per-request usage metadata
 - Grouping by model, provider, executor, alias, source, auth type, service tier, reasoning effort, and failure status
 - Request, failure, input/output/reasoning/cache token, latency, TTFT, generation-time, TPS, and cache-hit statistics
-- Today, last 5 hours, last 7 days, last 30 days, current month, and custom local date-time ranges
+- Today, last 24 hours, last 7 days, last 30 days, current month, and custom local date-time ranges
 - Minute, hour, day, week, and month trend aggregation with wheel zoom and pan
 - Token trends, model share, cost trends, model efficiency, and paginated request details
 - Source, model, and request-result filters

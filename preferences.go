@@ -24,7 +24,7 @@ var dashboardGranularities = map[string]struct{}{
 }
 
 var dashboardTimeRangeModes = map[string]struct{}{
-	"custom": {}, "last_5_hours": {}, "last_7_days": {}, "last_30_days": {}, "current_month": {}, "all": {},
+	"custom": {}, "last_24_hours": {}, "last_7_days": {}, "last_30_days": {}, "current_month": {}, "all": {},
 }
 
 type DashboardPreferences struct {
@@ -83,6 +83,10 @@ func normalizeDashboardPreferences(input DashboardPreferences) (DashboardPrefere
 	mode := input.TimeRangeMode
 	if mode == "" {
 		mode = defaultTimeRangeMode
+	}
+	// Preferences saved before last_5_hours became last_24_hours must still load.
+	if mode == "last_5_hours" {
+		mode = "last_24_hours"
 	}
 	if _, ok := dashboardTimeRangeModes[mode]; !ok {
 		return DashboardPreferences{}, fmt.Errorf("time_range_mode is unsupported")

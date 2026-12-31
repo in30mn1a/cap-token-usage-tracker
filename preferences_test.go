@@ -65,6 +65,20 @@ func TestDashboardTimeRangeModesMatchDashboardScript(t *testing.T) {
 	}
 }
 
+func TestDashboardPreferencesMigrateLegacyLastFiveHours(t *testing.T) {
+	got, err := normalizeDashboardPreferences(DashboardPreferences{
+		RequestPageSize:   100,
+		DimensionPageSize: 100,
+		TimeRangeMode:     "last_5_hours",
+	})
+	if err != nil {
+		t.Fatalf("legacy last_5_hours preference rejected: %v", err)
+	}
+	if got.TimeRangeMode != "last_24_hours" {
+		t.Fatalf("legacy last_5_hours normalized to %q, want last_24_hours", got.TimeRangeMode)
+	}
+}
+
 // The granularity select is the only place the option values are declared, so a
 // new one there has to be accepted by the server or saving it 400s and the
 // reader silently loses the choice on the next load.
