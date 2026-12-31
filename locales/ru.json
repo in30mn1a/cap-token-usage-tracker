@@ -112,7 +112,7 @@
   "currency.rate": " · 1 USD = {rate} CNY",
   "currency.stale": " · кэшированный курс",
   "trend.title": "Тренд использования токенов",
-  "trend.subtitle": "Стек Input / Output / чтения кэша · пунктирная линия доли попаданий",
+  "trend.subtitle": "Стек Input (с чтением кэша) / Output · пунктирная линия доли попаданий",
   "trend.cacheHitRate": "Доля попаданий в кэш",
   "trend.selected": "Показываются только {model}",
   "trend.zoomTip": "Прокрутка — масштаб · Shift + прокрутка — панорамирование",

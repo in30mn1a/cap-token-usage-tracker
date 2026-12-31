@@ -112,7 +112,7 @@
   "currency.rate": " · 1 USD = {rate} CNY",
   "currency.stale": " · cached rate",
   "trend.title": "Token usage trend",
-  "trend.subtitle": "Input / Output / Cache Read Token stack · dashed cache hit rate",
+  "trend.subtitle": "Input (incl. cache read) / Output Token stack · dashed cache hit rate",
   "trend.cacheHitRate": "Cache hit rate",
   "trend.selected": "Showing only {model}",
   "trend.zoomTip": "Scroll to zoom · Shift + scroll to pan",

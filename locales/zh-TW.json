@@ -112,7 +112,7 @@
   "currency.rate": " · 1 USD = {rate} CNY",
   "currency.stale": " · 快取匯率",
   "trend.title": "Token 消耗趨勢",
-  "trend.subtitle": "輸入 / 輸出 / 快取讀取 Token 堆疊 · 快取命中率虛線",
+  "trend.subtitle": "輸入（含快取讀取）/ 輸出 Token 堆疊 · 快取命中率虛線",
   "trend.cacheHitRate": "快取命中率",
   "trend.selected": "僅顯示 {model}",
   "trend.zoomTip": "滾輪縮放 · Shift + 滾輪平移",

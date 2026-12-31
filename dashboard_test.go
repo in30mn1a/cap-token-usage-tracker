@@ -474,6 +474,71 @@ equal(sortedRequestItems(items).map(function(item){return item.sequence;}).join(
 	}
 }
 
+func TestDashboardTokenTrendStacksCacheReadInsideInput(t *testing.T) {
+	html := dashboardHTML
+	for _, required := range []string{
+		`function trendStackSegments(point)`,
+		`trendStackSegments(point).filter(`,
+		`function pointStackTotal(point){return trendStackSegments(point).reduce(`,
+		`--cache-read-color:#b3aeff`,
+		`--cache-hit-color:#e58a1a`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("dashboard missing input-nested cache read stack %q", required)
+		}
+	}
+	for _, forbidden := range []string{
+		`y:base-inputH-outputH-cacheReadH`,
+		`y:chartY+chartH-inputH-outputH-cacheReadH`,
+		`if(trendSeriesVisible('cacheRead'))total+=Number(point.cacheRead||0)`,
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("dashboard still stacks cache read on top of input via %q", forbidden)
+		}
+	}
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not available")
+	}
+	start := strings.Index(html, "function trendSeriesVisible(key)")
+	end := strings.Index(html, "function emptyTrendBucket(info)")
+	if start < 0 || end < start {
+		t.Fatal("dashboard trend stack helpers are missing")
+	}
+	script := `
+var hiddenTrendSeries=new Set(),formatterLocale='en-US';
+function t(key){return key;}
+function localeNumber(value){return String(value);}
+` + html[start:end] + `
+function equal(actual,expected,label){if(actual!==expected)throw new Error(label+': expected '+expected+', got '+actual);}
+var point={input:16830496,output:189037,cacheRead:15121001};
+var segments=trendStackSegments(point);
+equal(segments.map(function(s){return s.series+':'+s.value;}).join(','),'input:1709495,cacheRead:15121001,output:189037','default segments');
+equal(segments[0].value+segments[1].value,point.input,'uncached input plus cache read equals input');
+equal(pointStackTotal(point),17019533,'stack total must not double-count cache read');
+hiddenTrendSeries.add('cacheRead');
+segments=trendStackSegments(point);
+equal(segments.map(function(s){return s.series+':'+s.value;}).join(','),'input:16830496,output:189037','without cache read overlay input stays complete');
+equal(pointStackTotal(point),17019533,'total without cache read overlay');
+hiddenTrendSeries.delete('cacheRead');
+hiddenTrendSeries.add('input');
+equal(pointStackTotal(point),15310038,'cache read alone when input hidden');
+hiddenTrendSeries=new Set();
+equal(pointStackTotal({input:100,output:10,cacheRead:150}),160,'cache read above input never produces negative uncached input');
+`
+	command := exec.Command(node, "--check", "-")
+	command.Stdin = strings.NewReader(script)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("dashboard trend stack test script syntax: %v\n%s", err, output)
+	}
+	command = exec.Command(node, "-")
+	command.Stdin = strings.NewReader(script)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("dashboard trend stack execution: %v\n%s", err, output)
+	}
+}
+
 func TestDashboardSourceFilterUsesSharedQueryScope(t *testing.T) {
 	html := dashboardHTML
 	for _, required := range []string{

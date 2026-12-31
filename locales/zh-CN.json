@@ -112,7 +112,7 @@
   "currency.rate": " · 1 USD = {rate} CNY",
   "currency.stale": " · 缓存汇率",
   "trend.title": "Token 消耗趋势",
-  "trend.subtitle": "输入 / 输出 / 缓存读取 Token 堆叠 · 缓存命中率虚线",
+  "trend.subtitle": "输入（含缓存读取）/ 输出 Token 堆叠 · 缓存命中率虚线",
   "trend.cacheHitRate": "缓存命中率",
   "trend.selected": "仅显示 {model}",
   "trend.zoomTip": "滚轮缩放 · Shift + 滚轮平移",
